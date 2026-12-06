@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tools::Ctx;
 
-const VERSION: &str = "0.2.1";
+const VERSION: &str = "0.2.2";
 
 struct Args {
     model: String,

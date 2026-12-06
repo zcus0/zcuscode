@@ -30,7 +30,8 @@ pub fn gray(s: &str) -> String { paint("90")(s) }
 /// Read one line from stdin. Piped stdin yields successive lines; a TTY gets
 /// line editing (arrows, home/end, backspace) and slash-command completion.
 pub fn read_line(prompt: &str) -> Option<String> {
-    if !tty() || !std::io::stdin().is_terminal() {
+    // Editing keys need a terminal, but not color.
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         print!("{prompt}");
         let _ = stdout().flush();
         let mut line = String::new();
