@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tools::Ctx;
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.2.1";
 
 struct Args {
     model: String,
@@ -511,6 +511,36 @@ fn slash(s: &mut Session, cfg: &mut Config, line: &str) -> Result<bool, String> 
     Ok(false)
 }
 
+/// `zcuscode update` — run the same installer the curl one-liner uses.
+async fn self_update() -> Result<(), String> {
+    let url = "https://zcus0.github.io/zcuscode/install.sh";
+    println!("{}", ui::gray(&format!("fetching {url}")));
+    let script = reqwest::get(url)
+        .await
+        .map_err(|e| format!("download failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("download failed: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !script.contains("zcuscode") {
+        return Err("installer looks wrong, aborted".into());
+    }
+    let tmp = std::env::temp_dir().join(format!("zcuscode-install-{}.sh", std::process::id()));
+    std::fs::write(&tmp, script).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let sh = if cfg!(windows) { "sh" } else { "/bin/sh" };
+    let status = std::process::Command::new(sh)
+        .arg(&tmp)
+        .status()
+        .map_err(|e| format!("could not run {sh}: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    if !status.success() {
+        return Err(format!("installer exited with {status}"));
+    }
+    println!("{}", ui::gray("restart zcuscode to use the new version"));
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     if let Err(e) = real_main().await {
@@ -522,6 +552,9 @@ async fn main() {
 async fn real_main() -> Result<(), String> {
     let mut cfg = config::load();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("update") {
+        return self_update().await;
+    }
     if args.iter().any(|a| a == "--agents") {
         for a in agent::agents() {
             println!("{} {}", ui::cyan(&format!("{:<8}", a.name)), a.description);

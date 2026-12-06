@@ -1,4 +1,4 @@
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent};
+use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, execute, terminal};
 use std::io::{stdout, BufRead, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,16 +27,227 @@ pub fn cyan(s: &str) -> String { paint("36")(s) }
 pub fn magenta(s: &str) -> String { paint("35")(s) }
 pub fn gray(s: &str) -> String { paint("90")(s) }
 
-/// Read one line from stdin. Piped stdin yields successive lines.
+/// Read one line from stdin. Piped stdin yields successive lines; a TTY gets
+/// line editing (arrows, home/end, backspace) and slash-command completion.
 pub fn read_line(prompt: &str) -> Option<String> {
-    print!("{prompt}");
-    let _ = stdout().flush();
-    let mut line = String::new();
-    match std::io::stdin().lock().read_line(&mut line) {
-        Ok(0) => None,
-        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
-        Err(_) => None,
+    if !tty() || !std::io::stdin().is_terminal() {
+        print!("{prompt}");
+        let _ = stdout().flush();
+        let mut line = String::new();
+        return match std::io::stdin().lock().read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+            Err(_) => None,
+        };
     }
+    read_editable(prompt)
+}
+
+const COMMANDS: &[&str] = &[
+    "/help",
+    "/new",
+    "/quit",
+    "/agents",
+    "/agent build",
+    "/agent plan",
+    "/agent explore",
+    "/agent review",
+    "/models",
+    "/provider",
+    "/provider add",
+    "/provider add openai",
+    "/provider add anthropic",
+    "/model",
+    "/model add ",
+    "/multi",
+    "/multi off",
+];
+
+/// Completions for a partial line: any command the line is still a prefix of.
+fn matches(line: &str) -> Vec<&'static str> {
+    if !line.starts_with('/') {
+        return vec![];
+    }
+    COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| c.starts_with(line) && *c != line)
+        .collect()
+}
+
+/// Repaint helper: clear the completion block under the prompt line,
+/// leaving the cursor back on the prompt line at column 0.
+fn erase_block(shown: usize) {
+    let mut out = stdout();
+    for _ in 0..shown {
+        let _ = execute!(
+            out,
+            cursor::MoveDown(1),
+            terminal::Clear(terminal::ClearType::CurrentLine),
+            cursor::MoveToColumn(0)
+        );
+    }
+    if shown > 0 {
+        let _ = execute!(out, cursor::MoveUp(shown as u16), cursor::MoveToColumn(0));
+    }
+}
+
+thread_local! {
+    static HISTORY: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn read_editable(prompt: &str) -> Option<String> {
+    let mut buf: Vec<char> = vec![];
+    let mut cur = 0usize;
+    let mut sel = 0usize;
+    let mut shown = 0usize;
+    // -1 = editing a fresh line, 0.. = position from the newest entry backwards.
+    let mut hist: i32 = -1;
+    let mut saved: Vec<char> = vec![];
+    terminal::enable_raw_mode().ok()?;
+    let _ = execute!(stdout(), cursor::Hide);
+    let res = loop {
+        let cands = matches(&buf.iter().collect::<String>());
+        if sel >= cands.len() {
+            sel = 0;
+        }
+        erase_block(shown);
+        let mut out = stdout();
+        let text: String = buf.iter().collect();
+        let _ = write!(out, "\r{prompt}{text}");
+        let _ = execute!(out, terminal::Clear(terminal::ClearType::UntilNewLine));
+        shown = cands.len().min(7);
+        for (i, c) in cands.iter().take(shown).enumerate() {
+            let label = format!(" {} {}", if i == sel { "❯" } else { " " }, c);
+            let _ = write!(out, "\r\n{}", if i == sel { bold(&label) } else { gray(&label) });
+        }
+        if shown > 0 {
+            let _ = execute!(out, cursor::MoveUp(shown as u16));
+        }
+        let _ = execute!(out, cursor::MoveToColumn((prompt.chars().count() + cur) as u16));
+        let _ = out.flush();
+
+        match event::read() {
+            Ok(CEvent::Key(KeyEvent { code, modifiers, .. })) => {
+                let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+                match code {
+                    KeyCode::Enter => {
+                        erase_block(shown);
+                        let mut out = stdout();
+                        let _ = write!(out, "\r{prompt}{text}\r\n");
+                        let _ = execute!(
+                            out,
+                            terminal::Clear(terminal::ClearType::UntilNewLine),
+                            cursor::Show
+                        );
+                        if !text.trim().is_empty() {
+                            HISTORY.with(|h| {
+                                let mut h = h.borrow_mut();
+                                if h.last() != Some(&text) {
+                                    h.push(text.clone());
+                                    if h.len() > 200 {
+                                        h.remove(0);
+                                    }
+                                }
+                            });
+                        }
+                        break Some(text);
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        erase_block(shown);
+                        let _ = write!(stdout(), "\r{prompt}{text}^C\r\n");
+                        let _ = execute!(stdout(), cursor::Show);
+                        break None;
+                    }
+                    KeyCode::Char('d') if ctrl => {
+                        erase_block(shown);
+                        let _ = write!(stdout(), "\r{prompt}{text}\r\n");
+                        let _ = execute!(stdout(), cursor::Show);
+                        break if buf.is_empty() { None } else { Some(text) };
+                    }
+                    KeyCode::Backspace => {
+                        if cur > 0 {
+                            cur -= 1;
+                            buf.remove(cur);
+                        }
+                        sel = 0;
+                    }
+                    KeyCode::Delete => {
+                        if cur < buf.len() {
+                            buf.remove(cur);
+                        }
+                        sel = 0;
+                    }
+                    KeyCode::Left => cur = cur.saturating_sub(1),
+                    KeyCode::Right => cur = (cur + 1).min(buf.len()),
+                    KeyCode::Home => cur = 0,
+                    KeyCode::End => cur = buf.len(),
+                    KeyCode::Up => {
+                        if !cands.is_empty() {
+                            sel = (sel + cands.len() - 1) % cands.len();
+                        } else {
+                            let n = HISTORY.with(|h| h.borrow().len()) as i32;
+                            if hist + 1 < n {
+                                if hist < 0 {
+                                    saved = buf.clone();
+                                }
+                                hist += 1;
+                                let i = (n - 1 - hist) as usize;
+                                buf = HISTORY.with(|h| h.borrow()[i].chars().collect());
+                                cur = buf.len();
+                            }
+                        }
+                    }
+                    KeyCode::Down => {
+                        if !cands.is_empty() {
+                            sel = (sel + 1) % cands.len();
+                        } else if hist >= 0 {
+                            hist -= 1;
+                            buf = if hist < 0 {
+                                saved.clone()
+                            } else {
+                                HISTORY.with(|h| {
+                                    let b = h.borrow();
+                                    let i = b.len() - 1 - hist as usize;
+                                    b[i].chars().collect()
+                                })
+                            };
+                            cur = buf.len();
+                        }
+                    }
+                    KeyCode::Tab => {
+                        if let Some(c) = cands.get(sel) {
+                            buf = c.chars().collect();
+                            cur = buf.len();
+                            sel = 0;
+                        }
+                    }
+                    KeyCode::Esc => {
+                        erase_block(shown);
+                        let _ = write!(stdout(), "\r{prompt}{text}\r\n");
+                        let _ = execute!(stdout(), cursor::Show);
+                        break None;
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        buf.insert(cur, c);
+                        cur += 1;
+                        sel = 0;
+                        hist = -1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let _ = execute!(stdout(), cursor::Show);
+                terminal::disable_raw_mode().ok();
+                return None;
+            }
+        }
+    };
+    let _ = execute!(stdout(), cursor::Show);
+    terminal::disable_raw_mode().ok();
+    res
 }
 
 pub fn emit_text(agent: &str, text: &str, multi: bool) {
@@ -160,4 +371,19 @@ pub fn pick(title: &str, items: &[(String, String)], current: Option<&str>) -> O
 
 pub fn newline() {
     let _ = writeln!(stdout());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches;
+
+    #[test]
+    fn completes_whole_words_only() {
+        assert!(matches("/pro").contains(&"/provider"));
+        assert!(matches("/provider a").contains(&"/provider add"));
+        assert!(matches("/provider add ").contains(&"/provider add openai"));
+        assert!(matches("/provider ad").contains(&"/provider add"));
+        assert!(matches("/model x").is_empty());
+        assert!(matches("hello").is_empty());
+    }
 }
