@@ -6,15 +6,15 @@ mod tools;
 mod ui;
 
 use agent::{find_agent, run_agent, RunOpts};
-use config::Config;
-use providers::{Client, Msg};
+use config::{Config, Provider};
+use providers::{Client, Msg, Part};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tools::Ctx;
 
-const VERSION: &str = "0.1.2";
+const VERSION: &str = "0.2.0";
 
 struct Args {
     model: String,
@@ -35,16 +35,22 @@ Usage: zcuscode [options] [prompt...]
 
 Options:
   -m, --model <ref>     provider:model (e.g. anthropic:claude-sonnet-5-5)
-      --provider <name>  switch provider (anthropic, openai, openrouter, ...)
+      --provider <name> switch provider (anthropic, openai, openrouter, ...)
   -a, --agent <name>    build, plan, explore, review
   -p, --print           non-interactive: print the final answer and exit
   -c, --continue        resume the last session in this directory
       --multi           ask every model in config.multi, pick one answer
       --yes             auto-approve bash commands
       --providers       pick a provider (arrow keys)
-      --models          list configured providers
+      --models          list configured providers and models
       --agents          list agents
-  -h, --help / -v, --version"
+  -h, --help / -v, --version
+
+In session:
+  /provider add [openai|anthropic]   add a custom provider (endpoint + key + models)
+  /provider [name]                   switch provider
+  /model add <name>                  add a model to the current provider
+  /model [ref]                       switch model"
     )
 }
 
@@ -92,11 +98,11 @@ fn save_session(dir: &std::path::Path, agent: &str, model: &str, messages: &[Msg
             .parts
             .iter()
             .map(|p| match p {
-                providers::Part::Text(t) => json!({"type":"text","text":t}),
-                providers::Part::ToolUse { id, name, input } => {
+                Part::Text(t) => json!({"type":"text","text":t}),
+                Part::ToolUse { id, name, input } => {
                     json!({"type":"tool_use","id":id,"name":name,"input":input})
                 }
-                providers::Part::ToolResult { tool_use_id, content, is_error } => json!({
+                Part::ToolResult { tool_use_id, content, is_error } => json!({
                     "type":"tool_result","tool_use_id":tool_use_id,"content":content,"is_error":is_error
                 }),
             })
@@ -108,7 +114,7 @@ fn save_session(dir: &std::path::Path, agent: &str, model: &str, messages: &[Msg
 }
 
 fn load_session(dir: &std::path::Path) -> Option<(String, String, Vec<Msg>)> {
-    let text = std::fs::read_to_string(dir.join(".zerocode-session.json")).ok()?;
+    let text = std::fs::read_to_string(dir.join(".zcuscode-session.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let agent = v["agent"].as_str().unwrap_or("build").to_string();
     let model = v["model"].as_str().unwrap_or("").to_string();
@@ -118,13 +124,13 @@ fn load_session(dir: &std::path::Path) -> Option<(String, String, Vec<Msg>)> {
         let mut parts = vec![];
         for p in m["parts"].as_array().unwrap_or(&vec![]) {
             match p["type"].as_str().unwrap_or("") {
-                "text" => parts.push(providers::Part::Text(p["text"].as_str().unwrap_or("").into())),
-                "tool_use" => parts.push(providers::Part::ToolUse {
+                "text" => parts.push(Part::Text(p["text"].as_str().unwrap_or("").into())),
+                "tool_use" => parts.push(Part::ToolUse {
                     id: p["id"].as_str().unwrap_or("").into(),
                     name: p["name"].as_str().unwrap_or("").into(),
                     input: p["input"].clone(),
                 }),
-                "tool_result" => parts.push(providers::Part::ToolResult {
+                "tool_result" => parts.push(Part::ToolResult {
                     tool_use_id: p["tool_use_id"].as_str().unwrap_or("").into(),
                     content: p["content"].as_str().unwrap_or("").into(),
                     is_error: p["is_error"].as_bool().unwrap_or(false),
@@ -163,10 +169,9 @@ async fn run_turn(
     let models: Vec<config::Resolved> =
         refs.iter().map(|r| config::resolve(r, cfg)).collect::<Result<_, _>>()?;
 
-    let mut results: Vec<(String, Vec<Msg>)> = vec![];
     if models.len() == 1 {
         let opts = RunOpts {
-            agent: agent.clone(),
+            agent,
             model: models[0].clone(),
             system_extra: None,
             max_tokens: cfg.max_tokens,
@@ -180,15 +185,27 @@ async fn run_turn(
         match out {
             Ok(messages) => {
                 s.messages = messages;
-                return Ok(());
+                Ok(())
             }
             Err(e) => {
                 s.messages.pop();
-                return Err(e);
+                Err(e)
             }
         }
+    } else {
+        fan_out(s, client, cfg, agent, &refs, models, direct).await
     }
+}
 
+async fn fan_out(
+    s: &mut Session,
+    client: &Client,
+    cfg: &Config,
+    agent: agent::Agent,
+    refs: &[String],
+    models: Vec<config::Resolved>,
+    direct: bool,
+) -> Result<(), String> {
     let spinner = ui::Spinner::start(&format!("asking {} models", models.len()));
     let mut handles = vec![];
     for (i, m) in models.into_iter().enumerate() {
@@ -203,16 +220,13 @@ async fn run_turn(
         };
         let client = client.clone_handle();
         let history = s.messages.clone();
-        let cwd = s.ctx.cwd.clone();
-        let yes = s.ctx.yes.clone();
-        let refname = refs[i].clone();
+        let ctx = Ctx { cwd: s.ctx.cwd.clone(), yes: s.ctx.yes.clone() };
+        let name = refs[i].clone();
         handles.push(tokio::spawn(async move {
-            let ctx = Ctx { cwd, yes };
-            let out = run_agent(&opts, &client, history, &ctx).await;
-            (refname, out)
+            (name, run_agent(&opts, &client, history, &ctx).await)
         }));
     }
-    let mut chosen: Option<(String, Vec<Msg>)> = None;
+    let mut results: Vec<(String, Vec<Msg>)> = vec![];
     for h in handles {
         match h.await {
             Ok((name, Ok(messages))) => results.push((name, messages)),
@@ -225,22 +239,26 @@ async fn run_turn(
         s.messages.pop();
         return Err("all models failed".into());
     }
-    if results.len() == 1 {
-        chosen = results.pop();
+
+    let chosen = if results.len() == 1 {
+        results.pop()
     } else {
         let items: Vec<(String, String)> = results
             .iter()
             .map(|(name, msgs)| {
                 let text = msgs.last().map(|m| m.text()).unwrap_or_default();
-                let head = text.lines().next().unwrap_or("").chars().take(70).collect::<String>();
+                let head: String = text.lines().next().unwrap_or("").chars().take(70).collect();
                 (name.clone(), head)
             })
             .collect();
-        if let Some(idx) = ui::pick("Continue with which answer?", &items, Some(&s.model)) {
-            println!("{}", ui::gray(&format!("→ continuing with {}", items[idx].0)));
-            chosen = Some(results.swap_remove(idx));
+        match ui::pick("Continue with which answer?", &items, Some(&s.model)) {
+            Some(i) => {
+                println!("{}", ui::gray(&format!("→ continuing with {}", items[i].0)));
+                Some(results.swap_remove(i))
+            }
+            None => None,
         }
-    }
+    };
     match chosen {
         Some((name, messages)) => {
             s.messages = messages;
@@ -253,50 +271,156 @@ async fn run_turn(
     Ok(())
 }
 
-fn list_agents() {
-    for a in agent::agents() {
-        println!("{} {}", ui::cyan(&format!("{:<8}", a.name)), a.description);
-    }
-}
-
 fn provider_items(cfg: &Config) -> Vec<(String, String)> {
     cfg.providers
         .iter()
         .map(|(n, p)| {
-            (
-                n.clone(),
-                format!(
-                    "{} · {} · {}",
-                    p.kind,
-                    p.base_url,
-                    if p.api_key.is_empty() && !p.no_key { "no key" } else { "key ok" }
-                ),
-            )
+            let key = if p.api_key.is_empty() && !p.no_key { "no key" } else { "key ok" };
+            let models = match p.models.len() {
+                0 => String::new(),
+                c => format!(" · {c} models"),
+            };
+            (n.clone(), format!("{} · {}{models} · {key}", p.kind, p.base_url))
         })
         .collect()
 }
 
 fn list_models(cfg: &Config) {
     for (n, p) in &cfg.providers {
-        let key = if p.api_key.is_empty() && !p.no_key { ui::red("no key") } else { ui::green("key ok") };
-        println!("{} {} {} {}", ui::cyan(&format!("{n:<12}")), format!("{:<10}", p.kind), p.base_url, key);
+        let key = if p.api_key.is_empty() && !p.no_key {
+            ui::red("no key")
+        } else {
+            ui::green("key ok")
+        };
+        let models = if p.models.is_empty() {
+            String::new()
+        } else {
+            ui::gray(&format!(" [{}]", p.models.join(", ")))
+        };
+        println!(
+            "{} {:<10} {} {}{models}",
+            ui::cyan(&format!("{n:<12}")),
+            p.kind,
+            p.base_url,
+            key
+        );
     }
     println!(
         "{}",
-        ui::gray(&format!("multi: {}", if cfg.multi.is_empty() { "(unset)".into() } else { cfg.multi.join(", ") }))
+        ui::gray(&format!(
+            "multi: {}",
+            if cfg.multi.is_empty() { "(unset)".into() } else { cfg.multi.join(", ") }
+        ))
     );
+}
+
+fn switch_provider(cfg: &mut Config, s: &mut Session) {
+    let model = config::model_items(cfg, &cfg.provider)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| cfg.model.clone());
+    s.model = format!("{}:{model}", cfg.provider);
+}
+
+/// Interactive provider wizard: name, type, endpoint, key, models.
+/// `hint` may name the type so scripts can skip the picker.
+fn add_provider(cfg: &mut Config, s: &mut Session, hint: &str) -> Result<(), String> {
+    println!("{}", ui::gray("add provider — blank name to cancel"));
+    let raw = ui::read_line("name: ").ok_or("cancelled")?;
+    let name = raw.trim().to_lowercase().replace([' ', '-'], "_");
+    if name.is_empty() {
+        return Ok(());
+    }
+    if cfg.providers.iter().any(|(n, _)| *n == name) {
+        return Err(format!("provider \"{name}\" already exists"));
+    }
+    let kind = if hint == "openai" || hint == "anthropic" {
+        hint
+    } else {
+        match ui::pick(
+            "Type",
+            &[
+                ("openai".into(), "OpenAI-compatible /chat/completions".into()),
+                ("anthropic".into(), "Anthropic /v1/messages".into()),
+            ],
+            Some("openai"),
+        ) {
+            Some(0) => "openai",
+            Some(1) => "anthropic",
+            _ => return Ok(()),
+        }
+    };
+    let base = ui::read_line("endpoint (e.g. https://api.example.com/v1): ").ok_or("cancelled")?;
+    let base = base.trim().trim_end_matches('/').to_string();
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err("endpoint must start with http:// or https://".into());
+    }
+    let key = ui::read_line("api key (blank for local server): ").ok_or("cancelled")?;
+    let key = key.trim().to_string();
+    let models_raw =
+        ui::read_line("models (comma separated, gauge: gpt-4o,gpt-4o-mini): ").ok_or("cancelled")?;
+    let models: Vec<String> = models_raw
+        .split(',')
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if models.is_empty() {
+        return Err("at least one model is required".into());
+    }
+
+    cfg.providers.push((
+        name.clone(),
+        Provider::custom(kind, &base, &key, models.clone()),
+    ));
+    cfg.provider = name.clone();
+    cfg.model = models[0].clone();
+    s.model = format!("{name}:{}", models[0]);
+    let path = config::save(cfg)?;
+    println!(
+        "{}",
+        ui::gray(&format!("→ {name} ({kind}) · {} model(s)", models.len()))
+    );
+    println!("{}", ui::gray(&format!("saved {}", path.display())));
+    Ok(())
+}
+
+fn add_model(cfg: &mut Config, s: &mut Session, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("usage: /model add <name>".into());
+    }
+    let current = cfg.provider.clone();
+    let Some(slot) = cfg.providers.iter_mut().find(|(n, _)| *n == current) else {
+        return Err(format!("unknown provider {current}"));
+    };
+    if slot.1.models.iter().any(|m| m == name) {
+        return Err(format!("model {name} already listed for {current}"));
+    }
+    slot.1.models.push(name.to_string());
+    slot.1.custom = true;
+    s.model = format!("{current}:{name}");
+    let path = config::save(cfg)?;
+    println!(
+        "{}",
+        ui::gray(&format!("→ {current}:{name} · saved {}", path.display()))
+    );
+    Ok(())
 }
 
 fn slash(s: &mut Session, cfg: &mut Config, line: &str) -> Result<bool, String> {
     let mut parts = line.trim_start_matches('/').splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
-    let quit = match cmd {
-        "quit" | "exit" | "q" => true,
+    let (sub, rest) = match arg.split_once(char::is_whitespace) {
+        Some((a, b)) => (a, b.trim()),
+        None => (arg, ""),
+    };
+
+    match cmd {
+        "quit" | "exit" | "q" => return Ok(true),
         "new" => {
             s.messages.clear();
             println!("{}", ui::gray("new session"));
-            false
         }
         "agents" => {
             let items: Vec<(String, String)> = agent::agents()
@@ -307,7 +431,6 @@ fn slash(s: &mut Session, cfg: &mut Config, line: &str) -> Result<bool, String> 
                 s.agent = items[i].0.clone();
                 println!("{}", ui::gray(&format!("→ agent {}", s.agent)));
             }
-            false
         }
         "agent" => {
             if arg.is_empty() {
@@ -318,18 +441,40 @@ fn slash(s: &mut Session, cfg: &mut Config, line: &str) -> Result<bool, String> 
             } else {
                 eprintln!("{}", ui::red(&format!("unknown agent {arg}")));
             }
-            false
         }
-        "models" => {
-            list_models(cfg);
-            false
+        "models" => list_models(cfg),
+        "provider" | "providers" => {
+            if sub == "add" {
+                add_provider(cfg, s, rest)?;
+            } else if arg.is_empty() {
+                if cmd == "providers" {
+                    list_models(cfg);
+                } else {
+                    let items = provider_items(cfg);
+                    if let Some(i) = ui::pick("Providers", &items, Some(&cfg.provider)) {
+                        cfg.provider = items[i].0.clone();
+                        switch_provider(cfg, s);
+                        println!("{}", ui::gray(&format!("→ provider {}", cfg.provider)));
+                    }
+                }
+            } else if cfg.providers.iter().any(|(n, _)| n == arg) {
+                cfg.provider = arg.into();
+                switch_provider(cfg, s);
+                println!("{}", ui::gray(&format!("→ provider {}", cfg.provider)));
+            } else {
+                eprintln!("{}", ui::red(&format!("unknown provider {arg} (try /provider add)")));
+            }
         }
         "model" => {
-            if arg.is_empty() {
-                let items: Vec<(String, String)> = cfg
-                    .providers
-                    .iter()
-                    .map(|(n, p)| (format!("{n}:{}", cfg.model), p.kind.clone()))
+            if sub == "add" {
+                add_model(cfg, s, rest)?;
+            } else if arg.is_empty() {
+                let items: Vec<(String, String)> = config::model_items(cfg, &cfg.provider)
+                    .into_iter()
+                    .map(|m| {
+                        let full = format!("{}:{m}", cfg.provider);
+                        (full, cfg.provider.clone())
+                    })
                     .collect();
                 if let Some(i) = ui::pick("Models", &items, Some(&s.model)) {
                     s.model = items[i].0.clone();
@@ -344,27 +489,6 @@ fn slash(s: &mut Session, cfg: &mut Config, line: &str) -> Result<bool, String> 
                     Err(e) => eprintln!("{}", ui::red(&e)),
                 }
             }
-            false
-        }
-        "providers" | "provider" => {
-            if cmd == "providers" || arg.is_empty() {
-                let items: Vec<(String, String)> = provider_items(cfg);
-                if cmd == "providers" {
-                    list_models(cfg);
-                } else if let Some(i) = ui::pick("Providers", &items, Some(&cfg.provider)) {
-                    cfg.provider = items[i].0.clone();
-                    // keep the current model, re-resolve against the new provider
-                    s.model = format!("{}:{}", cfg.provider, cfg.model);
-                    println!("{}", ui::gray(&format!("→ provider {}", cfg.provider)));
-                }
-            } else if cfg.providers.iter().any(|(n, _)| n == arg) {
-                cfg.provider = arg.into();
-                s.model = format!("{}:{}", cfg.provider, cfg.model);
-                println!("{}", ui::gray(&format!("→ provider {}", cfg.provider)));
-            } else {
-                eprintln!("{}", ui::red(&format!("unknown provider {arg}")));
-            }
-            false
         }
         "multi" => {
             if arg.is_empty() {
@@ -373,21 +497,18 @@ fn slash(s: &mut Session, cfg: &mut Config, line: &str) -> Result<bool, String> 
                 cfg.multi.clear();
                 println!("{}", ui::gray("multi off"));
             } else {
-                cfg.multi = arg.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                cfg.multi = arg
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
                 println!("{}", ui::gray(&format!("multi: {}", cfg.multi.join(", "))));
             }
-            false
         }
-        "help" => {
-            println!("{}", usage());
-            false
-        }
-        other => {
-            eprintln!("{}", ui::red(&format!("unknown command /{other}")));
-            false
-        }
-    };
-    Ok(quit)
+        "help" => println!("{}", usage()),
+        other => eprintln!("{}", ui::red(&format!("unknown command /{other}"))),
+    }
+    Ok(false)
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -402,7 +523,9 @@ async fn real_main() -> Result<(), String> {
     let mut cfg = config::load();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--agents") {
-        list_agents();
+        for a in agent::agents() {
+            println!("{} {}", ui::cyan(&format!("{:<8}", a.name)), a.description);
+        }
         return Ok(());
     }
     if args.iter().any(|a| a == "--models") {
@@ -410,7 +533,7 @@ async fn real_main() -> Result<(), String> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--providers") {
-        let items: Vec<(String, String)> = provider_items(&cfg);
+        let items = provider_items(&cfg);
         if let Some(i) = ui::pick("Providers", &items, Some(&cfg.provider)) {
             println!("{}", items[i].0);
         }
@@ -419,7 +542,10 @@ async fn real_main() -> Result<(), String> {
     let a = parse(args, &cfg)?;
     if let Some(name) = &a.provider {
         if !cfg.providers.iter().any(|(n, _)| n == name) {
-            return Err(format!("unknown provider {name}. Configured: {}", cfg.providers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
+            return Err(format!(
+                "unknown provider {name}. Configured: {}",
+                cfg.providers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+            ));
         }
         cfg.provider = name.clone();
     }
@@ -432,13 +558,18 @@ async fn real_main() -> Result<(), String> {
     };
     let yes = Arc::new(AtomicBool::new(std::env::args().any(|x| x == "--yes")));
 
+    let model = if a.provider.is_some() {
+        let m = config::model_items(&cfg, &cfg.provider)
+            .first()
+            .cloned()
+            .unwrap_or_else(|| cfg.model.clone());
+        format!("{}:{m}", cfg.provider)
+    } else {
+        a.model.clone()
+    };
     let mut s = Session {
         agent: if find_agent(&a.agent).is_some() { a.agent.clone() } else { "build".into() },
-        model: if a.provider.is_some() {
-            format!("{}:{}", cfg.provider, cfg.model)
-        } else {
-            a.model.clone()
-        },
+        model,
         messages: vec![],
         ctx: Ctx { cwd: cwd.clone(), yes },
     };
@@ -454,7 +585,15 @@ async fn real_main() -> Result<(), String> {
                 s.model = model;
             }
             s.messages = messages;
-            println!("{}", ui::gray(&format!("resumed {} messages · {} · {}", s.messages.len(), s.agent, s.model)));
+            println!(
+                "{}",
+                ui::gray(&format!(
+                    "resumed {} messages · {} · {}",
+                    s.messages.len(),
+                    s.agent,
+                    s.model
+                ))
+            );
         }
     }
 
@@ -462,7 +601,6 @@ async fn real_main() -> Result<(), String> {
 
     if !a.prompt.is_empty() {
         let prompt = a.prompt.join(" ");
-        // -p: emit plain text on the wire, so the answer appears exactly once.
         let result = run_turn(&mut s, &client, &cfg, &prompt, a.multi, a.print).await;
         save_session(&cwd, &s.agent, &s.model, &s.messages);
         result?;
@@ -478,8 +616,7 @@ async fn real_main() -> Result<(), String> {
         ui::gray(&format!("{} · {}", s.model, cwd.display()))
     );
     println!("{}", ui::gray(&format!("agent {} · /help · ctrl-d to exit", s.agent)));
-    loop {
-        let Some(line) = ui::read_line(&format!("\n{} ", ui::green("›"))) else { break };
+    while let Some(line) = ui::read_line(&format!("\n{} ", ui::green("›"))) {
         let t = line.trim().to_string();
         if t.is_empty() {
             continue;

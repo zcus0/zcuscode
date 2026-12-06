@@ -64,6 +64,26 @@ Built in: anthropic, openai, openrouter, deepseek, groq, mistral, together, xai,
 Anything with a `/chat/completions` endpoint works as `"type": "openai"`.
 `"noKey": true` for local servers that need no API key.
 
+### Custom provider
+
+In a session:
+
+```
+/provider add        # name → type (openai/anthropic) → endpoint → key → models
+/model add <name>    # append another model to the active provider
+```
+
+Or skip the picker with `/provider add anthropic`. Only providers you added are
+written back to `config.json`:
+
+```json
+"myprov": { "type": "openai", "baseUrl": "https://api.example.com/v1",
+            "apiKey": "sk-...", "models": ["gpt-4o", "gpt-4o-mini"] }
+```
+
+The `/model` picker lists that provider's `models`. `provider:model` always works
+for a model that is not in the list.
+
 ## Flags
 
 | | |
@@ -84,7 +104,9 @@ Anything with a `/chat/completions` endpoint works as `"type": "openai"`.
 |---|---|
 | `/agents` `/agent <name>` | arrow-key picker, or set directly |
 | `/provider` `/provider <name>` | provider picker, or set directly |
+| `/provider add [openai\|anthropic]` | add a custom provider (endpoint + key + models) |
 | `/model` `/model <provider>:<model>` | picker, or set directly |
+| `/model add <name>` | add a model to the active provider |
 | `/multi [a,b \| off]` | models to ask in parallel |
 | `/new` `/help` `/quit` | |
 
@@ -143,6 +165,7 @@ cargo build --release
 node test/smoke-rust.mjs   # both wire formats, tool loop, multi, errors, confirmation
 node test/print-once.mjs   # -p emits exactly one copy of the answer
 node test/providers.mjs    # default, /provider, /model, --provider, keyless local
+node test/custom-provider.mjs  # /provider add wizard, persistence, both wire formats
 node test/install.mjs      # packages, serves, curl|sh installs, installed binary runs
 node test/smoke.ts         # legacy TypeScript implementation
 ```
