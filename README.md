@@ -162,10 +162,12 @@ legacy-node/      the original TypeScript implementation (reference only)
 
 ```sh
 cargo build --release
+cargo test --release      # slash-command completion matcher
 node test/smoke-rust.mjs   # both wire formats, tool loop, multi, errors, confirmation
 node test/print-once.mjs   # -p emits exactly one copy of the answer
 node test/providers.mjs    # default, /provider, /model, --provider, keyless local
 node test/custom-provider.mjs  # /provider add wizard, persistence, both wire formats
+node test/stream.mjs       # tokens reach the screen as they arrive
 node test/install.mjs      # packages, serves, curl|sh installs, installed binary runs
 node test/smoke.ts         # legacy TypeScript implementation
 ```
