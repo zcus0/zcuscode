@@ -6,10 +6,17 @@ Multi-answer fan-out, selectable subagents, many providers.
 ## Install
 
 ```sh
-curl -fsSL https://<your-domain>/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zcus0/zcuscode/master/install.sh | sh
 ```
 
 On Windows (Git Bash / MSYS) the same command fetches `zcuscode.exe` into `~/bin`.
+
+Then:
+
+```sh
+export ANTHROPIC_API_KEY=sk-...    # or ZCUSCODE_OPENROUTER_API_KEY, ZCUSCODE_DEEPSEEK_API_KEY, ...
+zcuscode
+```
 
 No hosting needed to try it locally:
 
@@ -18,13 +25,6 @@ cargo build --release
 mkdir -p dist && cp target/release/zcuscode.exe dist/
 (cd dist && tar -czf zcuscode-x86_64-pc-windows-msvc.tar.gz zcuscode.exe)
 ZCUSCODE_BASE=./dist sh install.sh
-```
-
-Then:
-
-```sh
-export ANTHROPIC_API_KEY=sk-...    # or ZCUSCODE_OPENROUTER_API_KEY, ZCUSCODE_DEEPSEEK_API_KEY, ...
-zcuscode
 ```
 
 Build from source: `cargo build --release` -> `target/release/zcuscode.exe`.
@@ -119,8 +119,8 @@ them to the GitHub release.
 git tag v0.1.0 && git push --tags
 ```
 
-Before that, set the real download host in `install.sh` (`BASE`) or pass
-`ZCUSCODE_BASE`. Host `install.sh` itself anywhere static.
+`install.sh` downloads from `https://github.com/zcus0/zcuscode/releases/latest/download`.
+Override with `ZCUSCODE_BASE` for forks or local testing.
 
 ## Layout
 
