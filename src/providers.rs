@@ -109,6 +109,21 @@ fn to_openai(system: &str, messages: &[Msg]) -> Value {
     Value::Array(out)
 }
 
+/// Next chunk with an idle deadline, so a silent-but-open socket cannot hang a turn.
+use futures_util::StreamExt;
+
+async fn next_chunk<S>(stream: &mut S) -> Result<Option<bytes::Bytes>, String>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+{
+    match tokio::time::timeout(std::time::Duration::from_secs(60), stream.next()).await {
+        Ok(Some(Ok(b))) => Ok(Some(b)),
+        Ok(Some(Err(e))) => Err(format!("stream: {e}")),
+        Ok(None) => Ok(None),
+        Err(_) => Err("stream stalled: no data for 60s".into()),
+    }
+}
+
 fn url(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
@@ -136,7 +151,16 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Self {
-        Client { http: reqwest::Client::new() }
+        // A dead-but-open socket would otherwise hang the session forever.
+        // `shortcut:` no read budget per token — a slow stream still works, only a
+        // fully silent connection trips the 60s idle timeout. Add per-chunk
+        // deadlines here if a provider needs to abort mid-stream.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Client { http }
     }
     /// Shares the underlying connection pool; cheap to move into a task.
     pub fn clone_handle(&self) -> Client {
@@ -182,12 +206,10 @@ impl Client {
             body,
         ).await?;
 
-        use futures_util::StreamExt;
         let mut stream = res.bytes_stream();
         let mut buf = String::new();
         let mut blocks: HashMap<u64, (String, String, String)> = HashMap::new();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| format!("stream: {e}"))?;
+ while let Some(bytes) = next_chunk(&mut stream).await? {
             for data in sse_payloads(&String::from_utf8_lossy(&bytes), &mut buf) {
                 let Ok(j) = serde_json::from_str::<Value>(&data) else { continue };
                 match j["type"].as_str().unwrap_or("") {
@@ -256,12 +278,10 @@ impl Client {
             body,
         ).await?;
 
-        use futures_util::StreamExt;
         let mut stream = res.bytes_stream();
         let mut buf = String::new();
         let mut calls: HashMap<u64, (String, String, String)> = HashMap::new();
-        'outer: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| format!("stream: {e}"))?;
+        'outer: while let Some(bytes) = next_chunk(&mut stream).await? {
             for data in sse_payloads(&String::from_utf8_lossy(&bytes), &mut buf) {
                 if data == "[DONE]" { break 'outer; }
                 let Ok(j) = serde_json::from_str::<Value>(&data) else { continue };

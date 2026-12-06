@@ -1,6 +1,6 @@
 [package]
 name = "zcuscode"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Terminal coding agent"
 
@@ -11,6 +11,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 crossterm = "0.28"
 futures-util = "0.3"
+bytes = "1"
 regex = "1"
 
 [profile.release]

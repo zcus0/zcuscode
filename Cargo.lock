@@ -1454,8 +1454,9 @@ dependencies = [
 
 [[package]]
 name = "zcuscode"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
+ "bytes",
  "crossterm",
  "futures-util",
  "regex",
