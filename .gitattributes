@@ -1,0 +1,9 @@
+# shell scripts must stay LF or `sh install.sh` breaks on Linux/macOS
+*.sh text eol=lf
+*.yml text eol=lf
+*.rs text eol=lf
+*.ts text eol=lf
+*.mjs text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.toml text eol=lf

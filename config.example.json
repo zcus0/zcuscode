@@ -1,0 +1,14 @@
+{
+  "provider": "anthropic",
+  "model": "claude-sonnet-5-5",
+  "maxTokens": 8192,
+  "providers": {
+    "anthropic":  { "type": "anthropic", "baseUrl": "https://api.anthropic.com", "apiKey": "env:ANTHROPIC_API_KEY" },
+    "openai":     { "type": "openai", "baseUrl": "https://api.openai.com/v1", "apiKey": "env:OPENAI_API_KEY" },
+    "openrouter": { "type": "openai", "baseUrl": "https://openrouter.ai/api/v1", "apiKey": "env:OPENROUTER_API_KEY" },
+    "deepseek":   { "type": "openai", "baseUrl": "https://api.deepseek.com/v1", "apiKey": "env:DEEPSEEK_API_KEY" },
+    "groq":       { "type": "openai", "baseUrl": "https://api.groq.com/openai/v1", "apiKey": "env:GROQ_API_KEY" },
+    "ollama":     { "type": "openai", "baseUrl": "http://localhost:11434/v1", "noKey": true }
+  },
+  "multi": []
+}

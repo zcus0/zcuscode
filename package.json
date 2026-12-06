@@ -1,0 +1,13 @@
+{
+  "name": "zerocode",
+  "version": "0.1.0",
+  "description": "Minimal terminal coding agent. Rust, zero runtime dependencies.",
+  "type": "module",
+  "scripts": {
+    "test": "node test/smoke.ts"
+  },
+  "engines": {
+    "node": ">=22.6"
+  },
+  "license": "MIT"
+}
