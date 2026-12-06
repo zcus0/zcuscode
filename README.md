@@ -6,7 +6,7 @@ Multi-answer fan-out, selectable subagents, many providers.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zcus0/zcuscode/master/install.sh | sh
+curl -fsSL https://zcus0.github.io/zcuscode/install.sh | sh
 ```
 
 On Windows (Git Bash / MSYS) the same command fetches `zcuscode.exe` into `~/bin`.
