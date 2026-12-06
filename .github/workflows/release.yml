@@ -50,9 +50,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: install.sh
+      - name: Fetch installer
+        run: curl -fsSL -o install.sh https://raw.githubusercontent.com/zcus0/zcuscode/master/install.sh
 
       - uses: softprops/action-gh-release@v2
         with:
