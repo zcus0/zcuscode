@@ -242,20 +242,30 @@ fn render(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, 
         // "│ ❯ " + text + "│" must fit one row, so scroll instead of wrapping:
         // a wrapped row would break every cursor calculation below. Budget is in
         // display columns, so wide characters eat two.
-        let room = w.saturating_sub(6);
-        let mut start = 0;
-        let mut used = 0;
-        for i in 0..line.buf.len() {
-            used += char_width(line.buf[i]);
-            if used > room {
-                start = i + 1;
-                used -= char_width(line.buf[i]);
-                break;
-            }
-        }
-        let visible: String = line.buf.iter().skip(start).take(room).collect();
-        let mut content = format!("{} {visible}", cyan("❯"));
-        if start == 0 && line.buf.len() <= room {
+ let room = w.saturating_sub(6);
+ // Drop characters off the left until the rest fits: the cursor sits on
+ // the right, so the tail is the part worth keeping.
+ let mut start = 0;
+ let mut used: usize = line.buf.iter().map(|c| char_width(*c)).sum();
+ while start < line.buf.len() && used > room {
+ used -= char_width(line.buf[start]);
+ start += 1;
+ }
+ // The cursor must stay visible: Home (or any left move) can put it
+ // before the trimmed window, which also panicked the slice below.
+ let mut end = line.buf.len();
+ if line.cur < start {
+ start = line.cur;
+ let mut w = 0;
+ end = start;
+ while end < line.buf.len() && w + char_width(line.buf[end]) <= room {
+ w += char_width(line.buf[end]);
+ end += 1;
+ }
+ }
+ let visible: String = line.buf[start..end].iter().collect();
+ let mut content = format!("{} {visible}", cyan("❯"));
+ if start == 0 && end == line.buf.len() {
             if let Some(t) = &tail {
                 content.push_str(t);
             }
@@ -327,6 +337,15 @@ fn read_editable(prompt: &str, footer: Option<&str>) -> Option<String> {
         // Windows reports Press, Repeat and Release; only the first two count.
         let key = match event::read() {
             Ok(CEvent::Key(k)) if k.kind != KeyEventKind::Release => k,
+ Ok(CEvent::Resize(_, _)) => {
+ // The terminal reflowed what we painted and the cursor is no longer
+ // where we left it, so a relative wipe would miss. Erase whatever
+ // sits below the cursor and paint a fresh box at the new width.
+ let _ = write!(stdout(), "\r\x1b[J");
+ let _ = stdout().flush();
+ first = true;
+ continue;
+ }
             Ok(_) => continue,
             Err(_) => break None,
         };

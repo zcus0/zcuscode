@@ -101,7 +101,14 @@ function screen(bytes, rows = 24, cols = 80) {
           c = Math.min(cols - 1, (parts[1] || 1) - 1);
         } else if (cmd === "K") for (let k = c; k < cols; k++) grid[r][k] = " ";
         else if (cmd === "X") for (let k = c; k < Math.min(cols, c + n); k++) grid[r][k] = " ";
-        else if (cmd === "J") for (const row of grid) row.fill(" ");
+ else if (cmd === "J") {
+ // 0 or missing: cursor to end of screen. 2: the whole screen.
+ if (Number(num || 0) === 2) for (const row of grid) row.fill(" ");
+ else {
+ for (let k = c; k < cols; k++) grid[r][k] = " ";
+ for (let rr = r + 1; rr < rows; rr++) grid[rr].fill(" ");
+ }
+ }
         i = j + 1;
         continue;
       }
@@ -112,16 +119,25 @@ function screen(bytes, rows = 24, cols = 80) {
       i++;
       continue;
     }
-    if (c < cols) grid[r][c] = ch;
-    // wide characters occupy two columns; the terminal advances by two
-    c = Math.min(cols - 1, c + (WIDE.test(ch) ? 2 : 1));
+ if (c >= cols) {
+ // a real terminal wraps; clamping hides rows that are too long
+ if (r + 1 >= rows) {
+ scrolls++;
+ grid.shift();
+ grid.push(Array(cols).fill(" "));
+ } else r++;
+ c = 0;
+ }
+ grid[r][c] = ch;
+ // wide characters occupy two columns; the terminal advances by two
+ c += WIDE.test(ch)? 2: 1;
     i++;
   }
   return { scrolls, lines: grid.map((row) => row.join("").replace(/\s+$/, "")) };
 }
 
 /// Run the binary in a console, send keys one at a time, return what it painted.
-function drive(keys, { rows = 24, cols = 80, settle = 1400, exit = true } = {}) {
+function drive(keys, { rows = 24, cols = 80, settle = 1400, exit = true, after } = {}) {
   return new Promise((resolve) => {
     const p = pty.spawn(bin, [], {
       cwd: home,
@@ -144,6 +160,7 @@ function drive(keys, { rows = 24, cols = 80, settle = 1400, exit = true } = {}) 
         p.write(k);
         await new Promise((r) => setTimeout(r, 170));
       }
+ if (after) await after(p, () => out);
       await new Promise((r) => setTimeout(r, 800));
       // Snapshot the screen while the session is still live; ctrl-d would clear
       // the prompt and we would be photographing the goodbye instead.
@@ -214,6 +231,31 @@ for (const [name, keys] of [
   assert.equal([...row].length, 80, `${name}: border spans the terminal (${JSON.stringify(row)})`);
 }
 
+// --- a line of wide characters longer than the box must not overflow ------
+{
+ // 140 CJK chars: the old trim counted characters, not columns, so it kept
+ // 74 wide characters — 148 columns — and pushed the border off screen.
+ const out = await drive(["日".repeat(140)], { rows: 24, exit: false, settle: 2000 });
+ const { lines } = screen(out, 24);
+ const row = lines.find((l) => l.includes("❯") && l.startsWith("│"));
+ assert.ok(row, "the input row is on screen");
+ assert.equal([...row].length, 80, `wide input stays inside the box (${JSON.stringify(row)})`);
+ assert.ok(row.endsWith("│"), "the right border survives wide input");
+}
+
+// --- Home after a trimmed line must not panic ------------------------------
+{
+ // the trim pushes `start` past the cursor; slicing buf[start..cur] then
+ // panicked with "slice index starts at 38 but ends at 0".
+ // one write for the 140 chars: typing them at 170ms each outlives the
+ // harness timeout and the Home would never be sent.
+ const out = await drive(["日".repeat(140), "\x1b[H"], { rows: 24, exit: false, settle: 2000 });
+ assert.ok(!out.includes("panicked"), "Home on a trimmed line must not panic");
+ const { lines } = screen(out, 24);
+ const row = lines.find((l) => l.includes("❯") && l.startsWith("│"));
+ assert.ok(row && row.endsWith("│"), "the box is intact after Home");
+}
+
 // --- a big paste must not scroll either -----------------------------------
 {
   // one write, the way a terminal delivers a paste: 300 chars at once
@@ -234,4 +276,27 @@ for (const [name, keys] of [
 }
 
 server.close();
+// --- resizing the window must repaint at the new width --------------------
+{
+ // conpty replays the old screen on a resize, so the check cannot be what is
+ // on the grid. It is whether we painted a box of the new width ourselves,
+ // with no keystroke to prompt us.
+ let mark = 0;
+ const out = await drive([..."hello"], {
+ rows: 24,
+ exit: false,
+ after: async (p, sofar) => {
+ await new Promise((r) => setTimeout(r, 300));
+ mark = sofar().length;
+ p.resize(40, 24);
+ await new Promise((r) => setTimeout(r, 900));
+ },
+ });
+ const seg = out.slice(mark);
+ assert.ok(
+ seg.includes("─".repeat(38)),
+ "a 40-wide box is painted on resize, without a keystroke",
+ );
+}
+
 console.log("ok — screen: typing never scrolls, one box, the answer is visible");
