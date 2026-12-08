@@ -156,6 +156,38 @@ fn width() -> usize {
     terminal::size().map(|(w, _)| w as usize).unwrap_or(80).max(8)
 }
 
+/// Columns one character occupies on screen. CJK, Hangul, kana, fullwidth
+/// forms and emoji are double width; treating them as one leaves the box border
+/// short and the cursor in the wrong place.
+fn char_width(c: char) -> usize {
+    let u = c as u32;
+    // Combining marks sit on the previous character.
+    if (0x0300..=0x036F).contains(&u) || (0xFE00..=0xFE0F).contains(&u) {
+        return 0;
+    }
+    let wide = (0x1100..=0x115F).contains(&u)      // Hangul Jamo
+        || (0x2E80..=0x303E).contains(&u)          // CJK radicals, punctuation
+        || (0x3041..=0x33FF).contains(&u)          // kana, CJK compat
+        || (0x3400..=0x4DBF).contains(&u)          // CJK ext A
+        || (0x4E00..=0x9FFF).contains(&u)          // CJK unified
+        || (0xA000..=0xA4CF).contains(&u)          // Yi
+        || (0xAC00..=0xD7A3).contains(&u)          // Hangul syllables
+        || (0xF900..=0xFAFF).contains(&u)          // CJK compat ideographs
+        || (0xFE30..=0xFE6F).contains(&u)          // CJK compat forms
+        || (0xFF00..=0xFF60).contains(&u)          // fullwidth forms
+        || (0xFFE0..=0xFFE6).contains(&u)
+        || (0x1F300..=0x1F64F).contains(&u)        // emoji
+        || (0x1F680..=0x1F6FF).contains(&u)        // transport emoji
+        || (0x1F900..=0x1F9FF).contains(&u)
+        || (0x1FA70..=0x1FAFF).contains(&u)
+        || (0x20000..=0x3FFFD).contains(&u);       // CJK ext B+
+    if wide {
+        2
+    } else {
+        1
+    }
+}
+
 /// Printable width: escape sequences count as zero.
 fn str_width(s: &str) -> usize {
     let mut n = 0;
@@ -168,7 +200,7 @@ fn str_width(s: &str) -> usize {
         } else if c == '\x1b' {
             esc = true;
         } else {
-            n += 1;
+            n += char_width(c);
         }
     }
     n
@@ -208,9 +240,19 @@ fn render(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, 
             seq.push_str("\x1b[1A");
         }
         // "│ ❯ " + text + "│" must fit one row, so scroll instead of wrapping:
-        // a wrapped row would break every cursor calculation below.
+        // a wrapped row would break every cursor calculation below. Budget is in
+        // display columns, so wide characters eat two.
         let room = w.saturating_sub(6);
-        let start = line.cur.saturating_sub(room.saturating_sub(1));
+        let mut start = 0;
+        let mut used = 0;
+        for i in 0..line.buf.len() {
+            used += char_width(line.buf[i]);
+            if used > room {
+                start = i + 1;
+                used -= char_width(line.buf[i]);
+                break;
+            }
+        }
         let visible: String = line.buf.iter().skip(start).take(room).collect();
         let mut content = format!("{} {visible}", cyan("❯"));
         if start == 0 && line.buf.len() <= room {
@@ -230,8 +272,12 @@ fn render(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, 
             seq.push_str("\r\x1b[2K");
             seq.push_str(&gray(row));
         }
-        // Back up to the input row, just past "│ ❯ ".
-        let col = (line.cur - start) + 4;
+        // Back up to the input row, just past "│ ❯ ". The column is a display
+        // position, not a char index: wide characters take two columns.
+        let col: usize = 4 + line.buf[start.min(line.buf.len())..line.cur.min(line.buf.len())]
+            .iter()
+            .map(|c| char_width(*c))
+            .sum::<usize>();
         seq.push_str(&format!("\x1b[1A\x1b[{}G", col + 1));
         seq
     } else {
@@ -554,6 +600,20 @@ mod tests {
         assert_eq!(l.cur, 0);
         l.edit(&KeyCode::Delete);
         assert_eq!(l.text(), "XbY");
+    }
+
+    #[test]
+    fn width_counts_display_columns() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('日'), 2);
+        assert_eq!(char_width('の'), 2);
+        assert_eq!(char_width('한'), 2);
+        assert_eq!(char_width('🚀'), 2);
+        assert_eq!(char_width('\u{0301}'), 0, "combining accent takes no room");
+        // a row of wide characters must not overflow the border
+        let w = 40;
+        let row = box_row(w, "❯ 日本語のテスト");
+        assert_eq!(str_width(&row), w);
     }
 
     #[test]

@@ -47,7 +47,11 @@ writeFileSync(
   }),
 );
 
-/// Just enough terminal: CR, LF, CUU, CUD, CHA, CUP, EL, ED.
+/// Double-width characters: CJK, kana, Hangul, fullwidth forms, emoji.
+const WIDE =
+  /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]|[\u{1F300}-\u{1F64F}]|[\u{1F680}-\u{1F6FF}]|[\u{1F900}-\u{1F9FF}]|[\u{1FA70}-\u{1FAFF}]/u;
+
+/// Just enough terminal: CR, LF, CUU, CUD, CHA, CUP, EL, ECH, ED.
 function screen(bytes, rows = 24, cols = 80) {
   const grid = Array.from({ length: rows }, () => Array(cols).fill(" "));
   let r = 0,
@@ -96,6 +100,7 @@ function screen(bytes, rows = 24, cols = 80) {
           r = Math.min(rows - 1, parts[0] - 1);
           c = Math.min(cols - 1, (parts[1] || 1) - 1);
         } else if (cmd === "K") for (let k = c; k < cols; k++) grid[r][k] = " ";
+        else if (cmd === "X") for (let k = c; k < Math.min(cols, c + n); k++) grid[r][k] = " ";
         else if (cmd === "J") for (const row of grid) row.fill(" ");
         i = j + 1;
         continue;
@@ -108,7 +113,8 @@ function screen(bytes, rows = 24, cols = 80) {
       continue;
     }
     if (c < cols) grid[r][c] = ch;
-    c = Math.min(cols - 1, c + 1);
+    // wide characters occupy two columns; the terminal advances by two
+    c = Math.min(cols - 1, c + (WIDE.test(ch) ? 2 : 1));
     i++;
   }
   return { scrolls, lines: grid.map((row) => row.join("").replace(/\s+$/, "")) };
@@ -190,6 +196,30 @@ for (const rows of [24, 8]) {
   // the fake provider numbers its replies, and earlier blocks used some up
   assert.equal((text.match(/reply \d+ ok/g) || []).length, 2, "both answers are on screen");
   assert.equal((text.match(/zcuscode 0\./g) || []).length, 1, "the banner prints once");
+}
+
+// --- wide characters must not break the border --------------------------
+for (const [name, keys] of [
+  ["cjk", [..."日本語のテスト"]],
+  ["emoji", [..."hello 🚀🚀"]],
+]) {
+  const out = await drive(keys, { rows: 24, exit: false });
+  const { lines } = screen(out, 24);
+  const row = lines.find((l) => l.includes("❯") && l.startsWith("│"));
+  assert.ok(row, `${name}: the input row is on screen`);
+  assert.ok(row.endsWith("│"), `${name}: the right border is not pushed off (got ${JSON.stringify(row)})`);
+  // the row is read off a fixed-width grid: one cell per column, with the
+  // second cell of a wide character left blank
+  // count cells, not UTF-16 code units: an emoji is one cell but two units
+  assert.equal([...row].length, 80, `${name}: border spans the terminal (${JSON.stringify(row)})`);
+}
+
+// --- esc clears the line and repaints ------------------------------------
+{
+  const out = await drive([..."abc", "\x1b"], { rows: 24, exit: false });
+  const { lines } = screen(out, 24);
+  const row = lines.find((l) => l.includes("❯") && l.startsWith("│"));
+  assert.match(row, /❯\s*│/, `esc must clear the drawn line (got ${JSON.stringify(row)})`);
 }
 
 server.close();
