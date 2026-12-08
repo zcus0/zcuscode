@@ -42,7 +42,7 @@ pub fn gray(s: &str) -> String {
 }
 
 /// Read one line from stdin. Piped stdin yields successive lines; a TTY gets
-/// line editing (arrows, home/end, backspace) and slash-command completion.
+/// line editing (arrows, home/end, backspace) and inline slash completion.
 pub fn read_line(prompt: &str) -> Option<String> {
     // Editing keys need a terminal, but not color.
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
@@ -78,16 +78,20 @@ const COMMANDS: &[&str] = &[
     "/multi off",
 ];
 
-/// Completions for a partial line: any command the line is still a prefix of.
-fn matches(line: &str) -> Vec<&'static str> {
+/// The rest of the command the line is already a prefix of, if any.
+/// One suggestion keeps the display on a single line.
+fn suggestion(line: &str) -> Option<&'static str> {
     if !line.starts_with('/') {
-        return vec![];
+        return None;
     }
+    let space = format!("{line} ");
     COMMANDS
         .iter()
         .copied()
-        .filter(|c| c.starts_with(line) && *c != line)
-        .collect()
+        // A suggestion that only differs by a trailing space is noise.
+        .filter(|c| c.starts_with(line) && c.trim_end() != line)
+        // Prefer extending the word being typed over switching to a sibling.
+        .min_by_key(|c| (!c.starts_with(&space), c.len()))
 }
 
 thread_local! {
@@ -133,71 +137,51 @@ impl Line {
     }
 }
 
-/// Windows reports Press, Repeat and Release for every key. Only Press/Repeat
-/// may move the cursor, or typing and arrows double up.
-fn accept(kind: KeyEventKind) -> bool {
-    kind != KeyEventKind::Release
-}
-
-/// Erase the completion block drawn under the prompt line.
-fn erase_block(shown: usize) {
+/// Draw the prompt line once: text, then any ghost completion after the cursor.
+/// Always a single terminal line, so repeated redraws cannot stack up.
+fn draw(prompt: &str, line: &Line, ghost: Option<&str>) {
     let mut out = stdout();
-    for _ in 0..shown {
-        let _ = execute!(
-            out,
-            cursor::MoveDown(1),
-            terminal::Clear(terminal::ClearType::CurrentLine),
-            cursor::MoveToColumn(0)
-        );
+    let text = line.text();
+    let _ = write!(out, "\r\x1b[2K{prompt}{text}");
+    if let Some(g) = ghost {
+        let _ = write!(out, "{}", gray(&g[line.buf.len().min(g.len())..]));
     }
-    if shown > 0 {
-        let _ = execute!(out, cursor::MoveUp(shown as u16), cursor::MoveToColumn(0));
-    }
+    let _ = execute!(
+        out,
+        cursor::MoveToColumn((prompt.chars().count() + line.cur) as u16)
+    );
+    let _ = out.flush();
 }
 
 fn read_editable(prompt: &str) -> Option<String> {
     let mut line = Line::default();
-    let mut sel = 0usize;
-    let mut shown = 0usize;
     // -1 = editing a fresh line, 0.. = steps back from the newest entry.
     let mut hist: i32 = -1;
     let mut saved: Vec<char> = vec![];
     terminal::enable_raw_mode().ok()?;
     let _ = execute!(stdout(), cursor::Hide);
     let res = loop {
-        let cands = matches(&line.text());
-        if sel >= cands.len() {
-            sel = 0;
-        }
-        erase_block(shown);
-        {
-            let mut out = stdout();
-            let text = line.text();
-            let _ = write!(out, "\r{prompt}{text}");
-            let _ = execute!(out, terminal::Clear(terminal::ClearType::UntilNewLine));
-            shown = cands.len().min(7);
-            for (i, c) in cands.iter().take(shown).enumerate() {
-                let label = format!(" {} {}", if i == sel { "❯" } else { " " }, c);
-                let _ = write!(out, "\r\n{}", if i == sel { bold(&label) } else { gray(&label) });
-            }
-            if shown > 0 {
-                let _ = execute!(out, cursor::MoveUp(shown as u16));
-            }
-            let _ = execute!(out, cursor::MoveToColumn((prompt.chars().count() + line.cur) as u16));
-            let _ = out.flush();
-        }
+        let ghost = suggestion(&line.text())
+            .map(|s| s.to_string())
+            .filter(|s| {
+                // Only show the tail after the typed prefix.
+                s.len() > line.buf.len()
+            });
+        draw(prompt, &line, ghost.as_deref());
 
-        // Windows sends a Release event after every Press; act on Press only.
+        // Windows reports Press, Repeat and Release; only the first two count.
         let key = match event::read() {
-            Ok(CEvent::Key(k)) if accept(k.kind) => k,
+            Ok(CEvent::Key(k)) if k.kind != KeyEventKind::Release => k,
             Ok(_) => continue,
             Err(_) => break None,
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Enter => {
-                finish(&format!("\r{prompt}{}\r\n", line.text()));
                 let text = line.text();
+                let _ = execute!(stdout(), cursor::Show);
+                let _ = write!(stdout(), "\r\x1b[2K{prompt}{text}\r\n");
+                let _ = stdout().flush();
                 if !text.trim().is_empty() {
                     HISTORY.with(|h| {
                         let mut h = h.borrow_mut();
@@ -212,44 +196,41 @@ fn read_editable(prompt: &str) -> Option<String> {
                 break Some(text);
             }
             KeyCode::Char('c') if ctrl => {
-                finish(&format!("\r{prompt}{}^C\r\n", line.text()));
+                let _ = execute!(stdout(), cursor::Show);
+                let _ = write!(stdout(), "\r\x1b[2K{prompt}^{}\r\n", line.text());
+                let _ = stdout().flush();
                 break None;
             }
             KeyCode::Char('d') if ctrl => {
-                finish(&format!("\r{prompt}{}\r\n", line.text()));
+                let _ = execute!(stdout(), cursor::Show);
+                let _ = write!(stdout(), "\r\x1b[2K{prompt}{}\r\n", line.text());
+                let _ = stdout().flush();
                 break if line.buf.is_empty() { None } else { Some(line.text()) };
             }
             KeyCode::Esc => {
-                finish(&format!("\r{prompt}{}\r\n", line.text()));
-                break None;
+                line = Line::default();
+                hist = -1;
             }
-            KeyCode::Tab => {
-                if let Some(c) = cands.get(sel) {
-                    line.buf = c.chars().collect();
-                    line.cur = line.buf.len();
-                    sel = 0;
-                }
+            KeyCode::Tab | KeyCode::Right if suggestion(&line.text()).is_some() && line.cur == line.buf.len() => {
+                let fill = suggestion(&line.text()).unwrap();
+                line.buf = fill.chars().collect();
+                line.cur = line.buf.len();
+                hist = -1;
             }
             KeyCode::Up => {
-                if !cands.is_empty() {
-                    sel = (sel + cands.len() - 1) % cands.len();
-                } else {
-                    let n = HISTORY.with(|h| h.borrow().len()) as i32;
-                    if hist + 1 < n {
-                        if hist < 0 {
-                            saved = line.buf.clone();
-                        }
-                        hist += 1;
-                        let i = (n - 1 - hist) as usize;
-                        line.buf = HISTORY.with(|h| h.borrow()[i].chars().collect());
-                        line.cur = line.buf.len();
+                let n = HISTORY.with(|h| h.borrow().len()) as i32;
+                if hist + 1 < n {
+                    if hist < 0 {
+                        saved = line.buf.clone();
                     }
+                    hist += 1;
+                    let i = (n - 1 - hist) as usize;
+                    line.buf = HISTORY.with(|h| h.borrow()[i].chars().collect());
+                    line.cur = line.buf.len();
                 }
             }
             KeyCode::Down => {
-                if !cands.is_empty() {
-                    sel = (sel + 1) % cands.len();
-                } else if hist >= 0 {
+                if hist >= 0 {
                     hist -= 1;
                     line.buf = if hist < 0 {
                         saved.clone()
@@ -267,24 +248,13 @@ fn read_editable(prompt: &str) -> Option<String> {
                     continue;
                 }
                 if line.edit(&key.code) {
-                    sel = 0;
                     hist = -1;
                 }
             }
         }
     };
-    let _ = execute!(stdout(), cursor::Show);
     terminal::disable_raw_mode().ok();
     res
-}
-
-/// Replace the prompt line with the final text, clear the block, show the cursor.
-fn finish(line: &str) {
-    let mut out = stdout();
-    let _ = execute!(out, cursor::Show, cursor::MoveToColumn(0));
-    let _ = write!(out, "{line}");
-    let _ = execute!(out, terminal::Clear(terminal::ClearType::UntilNewLine));
-    let _ = out.flush();
 }
 
 pub fn emit_text(agent: &str, text: &str, multi: bool) {
@@ -299,7 +269,6 @@ pub fn emit_text(agent: &str, text: &str, multi: bool) {
 pub struct Spinner {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
-    label: String,
 }
 
 impl Spinner {
@@ -315,7 +284,7 @@ impl Spinner {
                 let mut i = 0;
                 while !stop2.load(Ordering::Relaxed) {
                     let mut out = stdout();
-                    let _ = write!(out, "\r{} {} ", frames[i % frames.len()], label2);
+                    let _ = write!(out, "\r\x1b[2K{} {} ", frames[i % frames.len()], label2);
                     let _ = out.flush();
                     i += 1;
                     std::thread::sleep(Duration::from_millis(90));
@@ -324,14 +293,14 @@ impl Spinner {
         } else {
             None
         };
-        Spinner { stop, handle, label }
+        Spinner { stop, handle }
     }
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
             let mut out = stdout();
-            let _ = write!(out, "\r{}\r", " ".repeat(self.label.chars().count() + 6));
+            let _ = write!(out, "\r\x1b[2K");
             let _ = out.flush();
         }
     }
@@ -384,7 +353,7 @@ pub fn pick(title: &str, items: &[(String, String)], current: Option<&str>) -> O
     let result = loop {
         match event::read() {
             Ok(CEvent::Key(KeyEvent { code, kind, .. })) => {
-                if !accept(kind) {
+                if kind == KeyEventKind::Release {
                     continue;
                 }
                 match code {
@@ -416,26 +385,18 @@ pub fn newline() {
 
 #[cfg(test)]
 mod tests {
-    use super::{matches, Line};
+    use super::{suggestion, Line};
     use crossterm::event::KeyCode;
 
     #[test]
-    fn completes_whole_words_only() {
-        assert!(matches("/pro").contains(&"/provider"));
-        assert!(matches("/provider a").contains(&"/provider add"));
-        assert!(matches("/provider add ").contains(&"/provider add openai"));
-        assert!(matches("/provider ad").contains(&"/provider add"));
-        assert!(matches("/model x").is_empty());
-        assert!(matches("hello").is_empty());
-    }
-
-    #[test]
-    fn release_events_are_ignored() {
-        use super::accept;
-        use crossterm::event::KeyEventKind;
-        assert!(accept(KeyEventKind::Press));
-        assert!(accept(KeyEventKind::Repeat));
-        assert!(!accept(KeyEventKind::Release), "Release must not move the cursor");
+    fn suggests_the_shortest_remaining_command() {
+        assert_eq!(suggestion("/mod"), Some("/model"));
+        assert_eq!(suggestion("/provider a"), Some("/provider add"));
+        assert_eq!(suggestion("/model add"), None);
+        assert_eq!(suggestion("hello"), None);
+        // an exact command word prefers its own arguments over a sibling
+        assert_eq!(suggestion("/model"), Some("/model add "));
+        assert_eq!(suggestion("/model x"), None);
     }
 
     #[test]
