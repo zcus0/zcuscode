@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tools::Ctx;
 
-const VERSION: &str = "0.3.1";
+const VERSION: &str = "0.4.0";
 
 struct Args {
     model: String,
@@ -643,13 +643,14 @@ async fn real_main() -> Result<(), String> {
         return Ok(());
     }
 
-    println!(
-        "{} · {}",
-        ui::bold(&format!("zcuscode {VERSION}")),
-        ui::gray(&format!("{} · {}", s.model, cwd.display()))
-    );
-    println!("{}", ui::gray(&format!("agent {} · /help · ctrl-d to exit", s.agent)));
-    while let Some(line) = ui::read_line(&format!("\n{} ", ui::green("›"))) {
+    println!();
+ println!("{} {}", ui::magenta("✻"), ui::bold(&format!("zcuscode {VERSION}")));
+ println!(" {} {}", ui::gray("model"), ui::cyan(&s.model));
+ println!(" {} {}", ui::gray("cwd  "), ui::gray(&cwd.display().to_string()));
+ println!(" {} {}", ui::gray("agent"), ui::green(&s.agent));
+ println!();
+   
+    while let Some(line) = ui::read_boxed(&format!("{} · /help · ctrl-d to exit", s.agent)) {
         let t = line.trim().to_string();
         if t.is_empty() {
             continue;

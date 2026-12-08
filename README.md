@@ -110,8 +110,12 @@ for a model that is not in the list.
 | `/multi [a,b \| off]` | models to ask in parallel |
 | `/new` `/help` `/quit` | |
 
-Prompt editing: `←`/`→` move, `Home`/`End`, `Backspace`/`Delete`, `↑`/`↓`
-history, `Tab` accepts the inline slash-command completion, `Esc` clears the line.
+The prompt is a framed box with a footer hint, redrawn in place: one row
+per keystroke, so typing can never scroll the screen. The rest of a slash
+command is shown dimmed after the cursor; `Tab` or `→` accepts it.
+
+Keys: `←`/`→` move, `Home`/`End`, `Backspace`/`Delete`, `↑`/`↓` history,
+`Esc` clears the line, `ctrl-c` cancels the line, `ctrl-d` exits.
 
 `--multi` sends the same prompt to every model in `multi` at once, streams them
 side by side, then asks which thread to continue with.
