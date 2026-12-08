@@ -214,6 +214,17 @@ for (const [name, keys] of [
   assert.equal([...row].length, 80, `${name}: border spans the terminal (${JSON.stringify(row)})`);
 }
 
+// --- a big paste must not scroll either -----------------------------------
+{
+  // one write, the way a terminal delivers a paste: 300 chars at once
+  const out = await drive(["a".repeat(300)], { rows: 24, exit: false, settle: 2000 });
+  const { scrolls, lines } = screen(out, 24);
+  assert.equal(scrolls, 0, "a paste must not scroll");
+  const row = lines.find((l) => l.includes("❯") && l.startsWith("│"));
+  assert.ok(row.endsWith("│"), "the border survives a long paste");
+  assert.equal(lines.filter((l) => l.startsWith("╭")).length, 1, "still one box after a paste");
+}
+
 // --- esc clears the line and repaints ------------------------------------
 {
   const out = await drive([..."abc", "\x1b"], { rows: 24, exit: false });
