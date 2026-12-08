@@ -143,6 +143,14 @@ pub fn run_agent<'a>(
                     },
                 )
                 .await?;
+ // A short answer has no trailing newline, so the markdown buffer still holds
+ // it: flush it or the last line never reaches the screen.
+ if !opts.direct {
+ let tail = md.flush();
+ if !tail.is_empty() {
+ crate::ui::emit_text(&opts.agent.name, &tail, opts.multi);
+ }
+ }
 
             let mut parts = vec![];
             if !text.is_empty() {

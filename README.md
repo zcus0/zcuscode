@@ -110,8 +110,10 @@ for a model that is not in the list.
 | `/multi [a,b \| off]` | models to ask in parallel |
 | `/new` `/help` `/quit` | |
 
-The prompt is a framed box with a footer hint, redrawn in place: one row
-per keystroke, so typing can never scroll the screen. The rest of a slash
+The prompt is a framed box with a footer hint, redrawn in place: the same
+three rows every keystroke, no trailing newline, so typing can never scroll the
+screen. The spinner steps aside as soon as text starts streaming, and the
+markdown buffer is flushed at the end of a turn so the last line shows. The rest of a slash
 command is shown dimmed after the cursor; `Tab` or `→` accepts it.
 
 Keys: `←`/`→` move, `Home`/`End`, `Backspace`/`Delete`, `↑`/`↓` history,
@@ -182,9 +184,10 @@ node test/providers.mjs    # default, /provider, /model, --provider, keyless loc
 node test/custom-provider.mjs  # /provider add wizard, persistence, both wire formats
 node test/stream.mjs       # tokens reach the screen as they arrive
 node test/agent.mjs        # AGENTS.md injected, read-only agents never auto-approve
+node test/screen.mjs       # real console: typing never scrolls, the answer shows
 node test/install.mjs      # packages, serves, curl|sh installs, installed binary runs
 node test/smoke.ts         # legacy TypeScript implementation
 ```
 
 All suites talk to a local fake provider and a local static server — no API key or
-network needed.
+network needed. `screen.mjs` needs `npm install` (node-pty) and is skipped without it.

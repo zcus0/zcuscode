@@ -44,26 +44,33 @@ pub fn gray(s: &str) -> String {
 /// Read one line from stdin. Piped stdin yields successive lines; a TTY gets
 /// line editing (arrows, home/end, backspace) and inline slash completion.
 pub fn read_line(prompt: &str) -> Option<String> {
-    // Editing keys need a terminal, but not color.
-    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
-        print!("{prompt}");
-        let _ = stdout().flush();
-        let mut line = String::new();
-        return match std::io::stdin().lock().read_line(&mut line) {
-            Ok(0) => None,
-            Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
-            Err(_) => None,
-        };
+    if !interactive() {
+        return piped(prompt);
     }
     read_editable(prompt, None)
 }
 
-/// The session prompt: framed box with a footer hint under it.
+/// The session prompt: a framed box with a footer hint under it.
 pub fn read_boxed(footer: &str) -> Option<String> {
-    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
-        return read_line("");
+    if !interactive() {
+        return piped("");
     }
     read_editable("", Some(footer))
+}
+
+fn interactive() -> bool {
+    std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+}
+
+fn piped(prompt: &str) -> Option<String> {
+    print!("{prompt}");
+    let _ = stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(0) => None,
+        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+        Err(_) => None,
+    }
 }
 
 const COMMANDS: &[&str] = &[
@@ -145,25 +152,8 @@ impl Line {
     }
 }
 
-/// Terminal columns, so the box border can span the width.
-fn width() -> u16 {
-    terminal::size().map(|(w, _)| w).unwrap_or(80)
-}
-
-/// Bottom-aligned to the terminal width: "{" + content + padding + "}".
-fn box_row(w: usize, content: &str) -> String {
-    let pad = w.saturating_sub(str_width(content) + 3);
-    format!("│ {content}{}│", " ".repeat(pad))
-}
-
-fn rule_row(w: usize, left: char, right: char) -> String {
-    format!("{left}{}{right}", "─".repeat(w.saturating_sub(2)))
-}
-
-fn footer_row(w: usize, hint: &str) -> String {
-    let hint: String = hint.chars().take(w.saturating_sub(4)).collect();
-    let fill = w.saturating_sub(4 + hint.chars().count());
-    format!("╰─{hint}{}─╯", " ".repeat(fill))
+fn width() -> usize {
+    terminal::size().map(|(w, _)| w as usize).unwrap_or(80).max(8)
 }
 
 /// Printable width: escape sequences count as zero.
@@ -184,32 +174,42 @@ fn str_width(s: &str) -> usize {
     n
 }
 
-/// Redraw the prompt. With a footer it becomes the framed two-row box; with
-/// none it is a plain single line (used by the /provider add wizard).
-/// Either way the same rows are redrawn in place, so nothing can stack up.
-fn draw(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, first: bool) {
-    let seq = render(prompt, footer, line, ghost, first);
-    let mut out = stdout();
-    let _ = out.write_all(seq.as_bytes());
-    let _ = out.flush();
+fn rule_row(w: usize, left: char, right: char) -> String {
+    format!("{left}{}{right}", "─".repeat(w.saturating_sub(2)))
 }
 
-/// The exact bytes one redraw emits. Kept separate so a test can assert the
-/// "never stacks up" invariant: a known number of rows, always the same rows.
+/// "│ content<pad>│", exactly `w` columns wide.
+fn box_row(w: usize, content: &str) -> String {
+    let pad = w.saturating_sub(str_width(content) + 3);
+    format!("│ {content}{}│", " ".repeat(pad))
+}
+
+/// "╰─hint<pad>─╯", exactly `w` columns wide.
+fn footer_row(w: usize, hint: &str) -> String {
+    let hint: String = hint.chars().take(w.saturating_sub(5)).collect();
+    let fill = w.saturating_sub(4 + hint.chars().count());
+    format!("╰─{hint}{}─╯", " ".repeat(fill))
+}
+
+/// The exact bytes one redraw emits.
+///
+/// The box is three rows and, when this returns, the cursor rests on the input
+/// row (the middle one). Rows are separated by `\n` and the last row has none:
+/// a newline written on the bottom screen row scrolls the terminal, which is
+/// what used to make every keystroke push the whole screen up one line.
 fn render(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, first: bool) -> String {
     let text = line.text();
     let tail = ghost.map(|g| gray(&g[line.buf.len().min(g.len())..]));
-    let w = width().max(2) as usize;
+    let w = width();
     if let Some(footer) = footer {
-        // Invariant: when we return, the cursor rests on the input row.
-        // Coming back we are one row below the top, so step up first.
         let mut seq = String::new();
+        // We rest on the input row, one below the top: step up first.
         if !first {
             seq.push_str("\x1b[1A");
         }
-        // "│ ❯ " + text + "│" must fit one row: scroll horizontally instead of
-        // wrapping, which would break the cursor arithmetic.
-        let room = w.saturating_sub(5);
+        // "│ ❯ " + text + "│" must fit one row, so scroll instead of wrapping:
+        // a wrapped row would break every cursor calculation below.
+        let room = w.saturating_sub(6);
         let start = line.cur.saturating_sub(room.saturating_sub(1));
         let visible: String = line.buf.iter().skip(start).take(room).collect();
         let mut content = format!("{} {visible}", cyan("❯"));
@@ -218,16 +218,19 @@ fn render(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, 
                 content.push_str(t);
             }
         }
-        for row in [
+        let rows = [
             rule_row(w, '╭', '╮'),
             box_row(w, &content),
             footer_row(w, footer),
-        ] {
+        ];
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                seq.push('\n');
+            }
             seq.push_str("\r\x1b[2K");
-            seq.push_str(&gray(&row));
-            seq.push('\n');
+            seq.push_str(&gray(row));
         }
-        // Back to the input row, just past "│ ❯ ".
+        // Back up to the input row, just past "│ ❯ ".
         let col = (line.cur - start) + 4;
         seq.push_str(&format!("\x1b[1A\x1b[{}G", col + 1));
         seq
@@ -241,9 +244,23 @@ fn render(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, 
     }
 }
 
-/// Clear the framed box (three rows) and leave the cursor on a fresh line.
-fn clear_box() {
-    let _ = write!(stdout(), "\r\x1b[2K\n\r\x1b[2K\n\r\x1b[2K\n");
+fn draw(prompt: &str, footer: Option<&str>, line: &Line, ghost: Option<&str>, first: bool) {
+    let seq = render(prompt, footer, line, ghost, first);
+    let mut out = stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
+/// Clear the prompt and leave the cursor ready to write a transcript line from
+/// column 1. No trailing newline, for the same bottom-row reason as render().
+fn wipe(boxed: bool) {
+    if boxed {
+        // Cursor rests on the input row; go to the top row and clear down.
+        let _ = write!(stdout(), "\x1b[1A\r\x1b[2K\n\r\x1b[2K\n\r\x1b[2K\x1b[2A");
+    } else {
+        let _ = write!(stdout(), "\r\x1b[2K");
+    }
+    let _ = stdout().flush();
 }
 
 fn read_editable(prompt: &str, footer: Option<&str>) -> Option<String> {
@@ -272,13 +289,7 @@ fn read_editable(prompt: &str, footer: Option<&str>) -> Option<String> {
             KeyCode::Enter => {
                 let text = line.text();
                 let _ = execute!(stdout(), cursor::Show);
-                if footer.is_some() {
-                    // Step up onto the box top row, then clear all three.
-                    let _ = execute!(stdout(), cursor::MoveUp(1));
-                    clear_box();
-                } else {
-                    let _ = write!(stdout(), "\r\x1b[2K\n");
-                }
+                wipe(footer.is_some());
                 let _ = write!(stdout(), "{}{text}\r\n", cyan("❯ "));
                 let _ = stdout().flush();
                 if !text.trim().is_empty() {
@@ -296,24 +307,14 @@ fn read_editable(prompt: &str, footer: Option<&str>) -> Option<String> {
             }
             KeyCode::Char('c') if ctrl => {
                 let _ = execute!(stdout(), cursor::Show);
-                if footer.is_some() {
-                    let _ = execute!(stdout(), cursor::MoveUp(1));
-                    clear_box();
-                } else {
-                    let _ = write!(stdout(), "\r\x1b[2K\n");
-                }
+                wipe(footer.is_some());
                 let _ = write!(stdout(), "^{}\r\n", line.text());
                 let _ = stdout().flush();
                 break None;
             }
             KeyCode::Char('d') if ctrl => {
                 let _ = execute!(stdout(), cursor::Show);
-                if footer.is_some() {
-                    let _ = execute!(stdout(), cursor::MoveUp(1));
-                    clear_box();
-                } else {
-                    let _ = write!(stdout(), "\r\x1b[2K\n");
-                }
+                wipe(footer.is_some());
                 let _ = stdout().flush();
                 break if line.buf.is_empty() { None } else { Some(line.text()) };
             }
@@ -370,8 +371,24 @@ fn read_editable(prompt: &str, footer: Option<&str>) -> Option<String> {
     res
 }
 
+/// Set once the first token of a turn has been painted, so the spinner knows
+/// to get off the line before it can erase the answer.
+static STREAMING: AtomicBool = AtomicBool::new(false);
+
+/// Call before each turn so the spinner runs and the stream starts clean.
+pub fn turn_start() {
+    STREAMING.store(false, Ordering::Relaxed);
+}
+
 pub fn emit_text(agent: &str, text: &str, multi: bool) {
     let mut out = stdout();
+    // First token of a turn: wipe the spinner line we are inheriting.
+    // Only on a terminal, and only when a colour cap is wanted anyway: piped
+    // output must stay free of escapes.
+    let first = !STREAMING.swap(true, Ordering::Relaxed);
+    if first && tty() {
+        let _ = write!(out, "\r\x1b[2K");
+    }
     if multi {
         let _ = write!(out, "{} ", magenta(&format!("[{agent}]")));
     }
@@ -388,17 +405,19 @@ impl Spinner {
     pub fn start(label: &str) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let label = label.to_string();
-        let enabled = tty();
-        let handle = if enabled {
+        let handle = if tty() {
             let stop2 = stop.clone();
-            let label2 = label.clone();
             Some(std::thread::spawn(move || {
                 let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut i = 0;
                 while !stop2.load(Ordering::Relaxed) {
-                    let mut out = stdout();
-                    let _ = write!(out, "\r\x1b[2K{} {} ", frames[i % frames.len()], label2);
-                    let _ = out.flush();
+                    // Text is arriving: never paint over it. The first token
+                    // wipes this line itself.
+                    if !STREAMING.load(Ordering::Relaxed) {
+                        let mut out = stdout();
+                        let _ = write!(out, "\r\x1b[2K{} {} ", frames[i % frames.len()], label);
+                        let _ = out.flush();
+                    }
                     i += 1;
                     std::thread::sleep(Duration::from_millis(90));
                 }
@@ -412,9 +431,11 @@ impl Spinner {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
-            let mut out = stdout();
-            let _ = write!(out, "\r\x1b[2K");
-            let _ = out.flush();
+            // Clearing would erase the first line of the answer.
+            if !STREAMING.load(Ordering::Relaxed) {
+                let _ = write!(stdout(), "\r\x1b[2K");
+                let _ = stdout().flush();
+            }
         }
     }
 }
@@ -447,7 +468,7 @@ pub fn pick(title: &str, items: &[(String, String)], current: Option<&str>) -> O
         let _ = writeln!(out, "{}", bold(title));
         n += 1;
         for (i, (name, desc)) in items.iter().enumerate() {
-            let marker = if i == idx { cyan("❯ ") } else { " ".into() };
+            let marker = if i == idx { cyan("❯ ") } else { "  ".to_string() };
             let label = if i == idx { bold(name) } else { name.clone() };
             if desc.is_empty() {
                 let _ = writeln!(out, "{marker}{label}");
@@ -498,8 +519,7 @@ pub fn newline() {
 
 #[cfg(test)]
 mod tests {
-    use super::{box_row, footer_row, render, rule_row, str_width, suggestion, Line};
-    use crossterm::event::KeyCode;
+    use super::*;
 
     #[test]
     fn suggests_the_shortest_remaining_command() {
@@ -510,54 +530,6 @@ mod tests {
         // an exact command word prefers its own arguments over a sibling
         assert_eq!(suggestion("/model"), Some("/model add "));
         assert_eq!(suggestion("/model x"), None);
-    }
-
-    #[test]
-    fn every_box_row_is_exactly_the_terminal_width() {
-        // Below ~8 columns the fixed "│ ❯ " prefix cannot fit; a real
-        // terminal is never that narrow.
-        for w in [8usize, 20, 80, 200] {
-            assert_eq!(str_width(&rule_row(w, '╭', '╮')), w);
-            assert_eq!(str_width(&box_row(w, "❯ hi")), w);
-            assert_eq!(str_width(&footer_row(w, "? for shortcuts")), w);
-            // an over-long footer must not push the border off the screen
-            assert_eq!(str_width(&footer_row(w, &"x".repeat(300))), w);
-        }
-        // colours do not count toward the width
-        assert_eq!(str_width("\x1b[90mab\x1b[0m"), 2);
-    }
-
-    #[test]
-    fn a_boxed_redraw_touches_exactly_three_rows() {
-        let mut l = Line::default();
-        for c in "/model".chars() {
-            l.edit(&crossterm::event::KeyCode::Char(c));
-        }
-        let seq = render("", Some("hint"), &l, None, true);
-        // three rows, each cleared from column 1
-        assert_eq!(seq.matches("\r\x1b[2K").count(), 3);
-        assert_eq!(seq.matches('\n').count(), 3);
-        // the cursor is parked one row up, on the input row
-        assert!(seq.ends_with('G'), "cursor ends at an absolute column");
-        assert!(seq.contains("\x1b[1A"));
-        assert_eq!(seq.matches("\x1b[1A").count(), 1, "a first draw must not step up");
-        // a redraw first steps up from the resting row
-        let again = render("", Some("hint"), &l, None, false);
-        assert_eq!(again.matches("\x1b[1A").count(), 2);
-    }
-
-    #[test]
-    fn a_long_line_scrolls_instead_of_wrapping() {
-        let mut l = Line::default();
-        for c in "x".repeat(400).chars() {
-            l.edit(&crossterm::event::KeyCode::Char(c));
-        }
-        let seq = render("", Some("hint"), &l, None, true);
-        let rows: Vec<&str> = seq.split('\n').collect();
-        assert_eq!(rows.len(), 4, "one row per box line, never more");
-        for r in &rows[1..3] {
-            assert_eq!(str_width(r.trim_start_matches("\r\x1b[2K")), super::width().max(2) as usize);
-        }
     }
 
     #[test]
@@ -582,5 +554,146 @@ mod tests {
         assert_eq!(l.cur, 0);
         l.edit(&KeyCode::Delete);
         assert_eq!(l.text(), "XbY");
+    }
+
+    #[test]
+    fn every_box_row_is_exactly_the_terminal_width() {
+        for w in [8usize, 20, 80, 200] {
+            assert_eq!(str_width(&rule_row(w, '╭', '╮')), w);
+            assert_eq!(str_width(&box_row(w, "❯ hi")), w);
+            assert_eq!(str_width(&footer_row(w, "? for shortcuts")), w);
+            // an over-long footer must not push the border off the screen
+            assert_eq!(str_width(&footer_row(w, &"x".repeat(300))), w);
+        }
+        // colours do not count toward the width
+        assert_eq!(str_width("\x1b[90mab\x1b[0m"), 2);
+    }
+
+    /// Just enough of a terminal to catch cursor drift: CR, LF, CUU, CHA, EL.
+    struct Screen {
+        grid: Vec<Vec<char>>,
+        row: usize,
+        col: usize,
+    }
+
+    impl Screen {
+        fn new(rows: usize, cols: usize) -> Self {
+            Screen {
+                grid: vec![vec![' '; cols]; rows],
+                // pretend a session is already on screen above the box
+                row: 5,
+                col: 0,
+            }
+        }
+        /// Apply bytes. Returns the row that scrolled, if the screen had to move.
+        fn write(&mut self, seq: &str) -> Option<usize> {
+            let cols = self.grid[0].len();
+            let b: Vec<char> = seq.chars().collect();
+            let mut i = 0;
+            let mut scrolled = None;
+            while i < b.len() {
+                match b[i] {
+                    '\r' => self.col = 0,
+                    '\n' => {
+                        if self.row + 1 == self.grid.len() {
+                            scrolled = Some(self.row);
+                        } else {
+                            self.row += 1;
+                        }
+                    }
+                    '\x1b' => {
+                        let mut j = i + 2;
+                        let mut num = String::new();
+                        while j < b.len() && (b[j].is_ascii_digit() || b[j] == ';') {
+                            num.push(b[j]);
+                            j += 1;
+                        }
+                        let n: usize = num.parse().unwrap_or(0);
+                        match b.get(j) {
+                            Some('A') => self.row = self.row.saturating_sub(n.max(1)),
+                            Some('G') => self.col = n.saturating_sub(1).min(cols - 1),
+                            Some('K') => {
+                                for k in self.col..cols {
+                                    self.grid[self.row][k] = ' ';
+                                }
+                            }
+                            _ => {}
+                        }
+                        i = j;
+                    }
+                    ch => {
+                        if !ch.is_control() {
+                            if self.col < cols {
+                                self.grid[self.row][self.col] = ch;
+                            }
+                            self.col = (self.col + 1).min(cols - 1);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            scrolled
+        }
+        fn rows(&self) -> Vec<String> {
+            self.grid
+                .iter()
+                .map(|r| r.iter().collect::<String>().trim_end().to_string())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_redraw_touches_three_rows_and_parks_on_the_input_row() {
+        let mut l = Line::default();
+        for c in "/mod".chars() {
+            l.edit(&KeyCode::Char(c));
+        }
+        let seq = render("", Some("hint"), &l, None, true);
+        assert_eq!(seq.matches('\n').count(), 2, "no trailing newline");
+        assert_eq!(seq.matches('\r').count(), 3, "one clear per row");
+        assert!(!seq.ends_with('\n'));
+        assert_eq!(seq.matches("\x1b[1A").count(), 1, "first draw must not step up");
+
+        let again = render("", Some("hint"), &l, None, false);
+        assert_eq!(again.matches("\x1b[1A").count(), 2);
+        assert_eq!(again.matches('\n').count(), 2);
+    }
+
+    #[test]
+    fn typing_never_moves_the_box() {
+        let mut screen = Screen::new(24, 80);
+        let mut l = Line::default();
+        screen.write(&render("", Some("hint"), &l, None, true));
+        let input_row = screen.row;
+
+        for (n, ch) in "/model add x".chars().enumerate() {
+            l.edit(&KeyCode::Char(ch));
+            if screen.write(&render("", Some("hint"), &l, None, false)).is_some() {
+                panic!("redraw scrolled the screen on key {n}");
+            }
+            assert_eq!(screen.row, input_row, "cursor drifted on key {n}");
+        }
+        let rows = screen.rows();
+        assert!(rows[input_row - 1].starts_with('╭'), "top rule stayed put");
+        assert!(rows[input_row].contains("❯ /model add x"));
+        assert!(rows[input_row + 1].starts_with("╰─"), "footer stayed put");
+        assert!(rows[input_row + 2].is_empty(), "nothing leaked below the box");
+    }
+
+    #[test]
+    fn submit_does_not_scroll_and_leaves_a_clean_transcript() {
+        let mut screen = Screen::new(24, 80);
+        let mut l = Line::default();
+        for c in "hi".chars() {
+            l.edit(&KeyCode::Char(c));
+        }
+        screen.write(&render("", Some("hint"), &l, None, true));
+        let top = screen.row - 1;
+        // the bytes wipe() + the transcript write produce
+        screen.write("\x1b[1A\r\x1b[2K\n\r\x1b[2K\n\r\x1b[2K\x1b[2A");
+        screen.write("❯ hi\r\n");
+        let rows = screen.rows();
+        assert_eq!(rows[top], "❯ hi", "answer echoed where the box was");
+        assert!(rows[top + 1].is_empty() && rows[top + 2].is_empty());
     }
 }

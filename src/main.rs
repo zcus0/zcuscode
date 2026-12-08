@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tools::Ctx;
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.4.1";
 
 struct Args {
     model: String,
@@ -179,7 +179,8 @@ async fn run_turn(
             direct,
             yes: s.ctx.yes.clone(),
         };
-        let spinner = ui::Spinner::start("thinking");
+        ui::turn_start();
+ let spinner = ui::Spinner::start("thinking");
         let out = run_agent(&opts, client, s.messages.clone(), &s.ctx).await;
         spinner.stop();
         match out {
@@ -663,7 +664,11 @@ async fn real_main() -> Result<(), String> {
             }
             continue;
         }
-        if let Err(e) = run_turn(&mut s, &client, &cfg, &t, a.multi, false).await {
+        let outcome = run_turn(&mut s, &client, &cfg, &t, a.multi, false).await;
+        // Streamed text leaves the cursor on the answer's last row; without
+        // this the next prompt box would be painted on top of it.
+        ui::newline();
+        if let Err(e) = outcome {
             eprintln!("{}", ui::red(&e));
         }
         save_session(&cwd, &s.agent, &s.model, &s.messages);

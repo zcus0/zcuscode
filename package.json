@@ -4,10 +4,13 @@
   "description": "Minimal terminal coding agent. Rust, zero runtime dependencies.",
   "type": "module",
   "scripts": {
-    "test": "node test/smoke.ts"
+    "test": "cargo test --release && node test/smoke-rust.mjs && node test/print-once.mjs && node test/providers.mjs && node test/custom-provider.mjs && node test/stream.mjs && node test/agent.mjs && node test/screen.mjs && node test/install.mjs"
   },
   "engines": {
     "node": ">=22.6"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "node-pty": "^1.1.0"
+  }
 }

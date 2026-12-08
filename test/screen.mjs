@@ -1,0 +1,196 @@
+// The screens the user actually sees. Drives the release binary inside a real
+// console (ConPTY) and replays the escape sequences onto a virtual screen, so
+// "typing spams the terminal" is a test failure and not something to eyeball.
+// Run: node test/screen.mjs
+import { createServer } from "node:http";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+let pty;
+try {
+  pty = require("node-pty");
+} catch {
+  console.log("skip — screen: node-pty not installed (npm i -D node-pty)");
+  process.exit(0);
+}
+
+const bin = new URL("../target/release/zcuscode.exe", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+const home = mkdtempSync(join(tmpdir(), "zcp-screen-"));
+
+const events = (list) => list.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+const answer = (t) =>
+  events([
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t } },
+    { type: "message_stop" },
+  ]);
+
+let turn = 0;
+const server = createServer((req, res) => {
+  req.on("data", () => {});
+  req.on("end", () => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(answer(`reply ${++turn} ok`));
+  });
+});
+await new Promise((r) => server.listen(0, r));
+writeFileSync(
+  join(home, "config.json"),
+  JSON.stringify({
+    provider: "p",
+    model: "m",
+    providers: { p: { type: "anthropic", baseUrl: `http://127.0.0.1:${server.address().port}`, apiKey: "k" } },
+  }),
+);
+
+/// Just enough terminal: CR, LF, CUU, CUD, CHA, CUP, EL, ED.
+function screen(bytes, rows = 24, cols = 80) {
+  const grid = Array.from({ length: rows }, () => Array(cols).fill(" "));
+  let r = 0,
+    c = 0,
+    scrolls = 0;
+  const b = [...bytes];
+  for (let i = 0; i < b.length; ) {
+    const ch = b[i];
+    if (ch === "\r") {
+      c = 0;
+      i++;
+      continue;
+    }
+    if (ch === "\n") {
+      if (r + 1 >= rows) {
+        scrolls++;
+        grid.shift();
+        grid.push(Array(cols).fill(" "));
+      } else r++;
+      i++;
+      continue;
+    }
+    if (ch === "\x1b") {
+      if (b[i + 1] === "]") {
+        let j = i + 2;
+        while (j < b.length && b[j] !== "\x07") j++;
+        i = j + 1;
+        continue;
+      }
+      if (b[i + 1] === "[") {
+        let j = i + 2,
+          num = "";
+        while (j < b.length && /[0-9;?]/.test(b[j])) {
+          if (b[j] !== "?") num += b[j];
+          j++;
+        }
+        const cmd = b[j];
+        const parts = num.split(";").map((x) => parseInt(x) || 1);
+        const n = parseInt(num) || 1;
+        if (cmd === "A") r = Math.max(0, r - n);
+        else if (cmd === "B") r = Math.min(rows - 1, r + n);
+        else if (cmd === "C") c = Math.min(cols - 1, c + n);
+        else if (cmd === "D") c = Math.max(0, c - n);
+        else if (cmd === "G") c = Math.min(cols - 1, n - 1);
+        else if (cmd === "H") {
+          r = Math.min(rows - 1, parts[0] - 1);
+          c = Math.min(cols - 1, (parts[1] || 1) - 1);
+        } else if (cmd === "K") for (let k = c; k < cols; k++) grid[r][k] = " ";
+        else if (cmd === "J") for (const row of grid) row.fill(" ");
+        i = j + 1;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === "\x07" || (ch < " " && ch !== "\t")) {
+      i++;
+      continue;
+    }
+    if (c < cols) grid[r][c] = ch;
+    c = Math.min(cols - 1, c + 1);
+    i++;
+  }
+  return { scrolls, lines: grid.map((row) => row.join("").replace(/\s+$/, "")) };
+}
+
+/// Run the binary in a console, send keys one at a time, return what it painted.
+function drive(keys, { rows = 24, cols = 80, settle = 1400, exit = true } = {}) {
+  return new Promise((resolve) => {
+    const p = pty.spawn(bin, [], {
+      cwd: home,
+      cols,
+      rows,
+      env: { ...process.env, ZCUSCODE_HOME: home, ANTHROPIC_API_KEY: "k" },
+    });
+    let out = "";
+    p.onData((d) => (out += d));
+    const done = () => {
+      try {
+        p.kill();
+      } catch {}
+      resolve(out);
+    };
+    p.onExit(done);
+    (async () => {
+      await new Promise((r) => setTimeout(r, settle));
+      for (const k of keys) {
+        p.write(k);
+        await new Promise((r) => setTimeout(r, 170));
+      }
+      await new Promise((r) => setTimeout(r, 800));
+      // Snapshot the screen while the session is still live; ctrl-d would clear
+      // the prompt and we would be photographing the goodbye instead.
+      if (exit) {
+        p.write("\x04");
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      done();
+    })();
+    setTimeout(done, 20000);
+  });
+}
+
+// --- typing never scrolls, on a tall and on a short terminal ----------------
+for (const rows of [24, 8]) {
+  const out = await drive([..."/model"], { rows, exit: false });
+  const { scrolls, lines } = screen(out, rows);
+  // The banner paints once; after that nothing may push the screen.
+  assert.ok(scrolls <= 1, `typing must not scroll (rows=${rows}); saw ${scrolls}`);
+  const box = lines.filter((l) => l.includes("❯"));
+  assert.ok(box.length >= 1, "the prompt is on screen");
+  const all = lines.join("\n");
+  assert.match(all, /❯/, "the prompt is on screen");
+  assert.match(all, /model/, "the typed text is on screen");
+  // exactly one box: one top rule, one footer
+  assert.equal(lines.filter((l) => l.startsWith("╭")).length, 1, "one box, not a stack");
+  assert.equal(lines.filter((l) => l.startsWith("╰")).length, 1, "one footer, not a stack");
+}
+
+// --- a full turn: the answer must be visible and the box must not creep ----
+{
+  const out = await drive([..."hello"].concat("\r"), { rows: 24, exit: false });
+  const { scrolls, lines } = screen(out, 24);
+  const text = lines.join("\n");
+  assert.equal(scrolls, 0, "a turn must not scroll");
+  assert.match(text, /❯ hello/, "the question is echoed once");
+  assert.match(text, /reply 1 ok/, "the answer reached the screen");
+  assert.equal(lines.filter((l) => l.startsWith("╭")).length, 1, "one box, not a stack");
+}
+
+// --- two turns in a row must not pile boxes or banners -------------------
+{
+  const out = await drive([..."one", "\r", ..."two", "\r"], { rows: 40, exit: false });
+  const { scrolls, lines } = screen(out, 40);
+  const text = lines.join("\n");
+  assert.equal(scrolls, 0, "two turns must not scroll");
+  assert.equal(lines.filter((l) => l.startsWith("╭")).length, 1, "still one box");
+  const asked = lines.filter((l) => l.startsWith("❯ "));
+  assert.deepEqual(asked, ["❯ one", "❯ two"], "each question echoed once");
+  // the fake provider numbers its replies, and earlier blocks used some up
+  assert.equal((text.match(/reply \d+ ok/g) || []).length, 2, "both answers are on screen");
+  assert.equal((text.match(/zcuscode 0\./g) || []).length, 1, "the banner prints once");
+}
+
+server.close();
+console.log("ok — screen: typing never scrolls, one box, the answer is visible");
