@@ -169,7 +169,9 @@ pub fn all() -> Vec<Tool> {
                     .arg(flag)
                     .arg(s(input, "command"))
                     .current_dir(&ctx.cwd)
-                    .output()
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .and_then(|c| c.wait_with_output())
                     .map_err(|e| e.to_string())?;
                 let mut text = String::from_utf8_lossy(&out.stdout).to_string();
                 text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -257,8 +259,8 @@ pub fn emit_tool(agent: &str, name: &str, input: &Value, multi: bool) {
     let _ = out.flush();
 }
 
-pub fn confirm(ctx: &Ctx, name: &str, input: &Value) -> bool {
-    if ctx.yes.load(Ordering::Relaxed) || name != "bash" {
+pub fn confirm(ctx: &Ctx, name: &str, input: &Value, auto_ok: bool) -> bool {
+    if name != "bash" || (auto_ok && ctx.yes.load(Ordering::Relaxed)) {
         return true;
     }
     let cmd: String = s(input, "command").chars().take(120).collect();

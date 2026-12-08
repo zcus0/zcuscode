@@ -125,6 +125,12 @@ side by side, then asks which thread to continue with.
 The active agent can spawn a subagent with the `task` tool; subagents inherit the
 session model and are restricted to their own tool list.
 
+`AGENTS.md` or `CLAUDE.md` in the working directory (or its nearest parent) is
+injected into the system prompt, capped at 12k chars.
+
+Only `build` may auto-approve shell commands with `--yes`; the read-only agents
+always ask.
+
 ## bash confirmation
 
 Bash calls ask before running unless `--yes` is passed. Answers: `y`, `n`, or `a`
@@ -168,6 +174,7 @@ node test/print-once.mjs   # -p emits exactly one copy of the answer
 node test/providers.mjs    # default, /provider, /model, --provider, keyless local
 node test/custom-provider.mjs  # /provider add wizard, persistence, both wire formats
 node test/stream.mjs       # tokens reach the screen as they arrive
+node test/agent.mjs        # AGENTS.md injected, read-only agents never auto-approve
 node test/install.mjs      # packages, serves, curl|sh installs, installed binary runs
 node test/smoke.ts         # legacy TypeScript implementation
 ```

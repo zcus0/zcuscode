@@ -11,6 +11,8 @@ pub struct Agent {
     pub description: &'static str,
     pub system: &'static str,
     pub tools: &'static [&'static str],
+ /// Read-only agents never auto-approve a shell command, even with --yes.
+ pub writes: bool,
 }
 
 pub fn agents() -> Vec<Agent> {
@@ -20,24 +22,28 @@ pub fn agents() -> Vec<Agent> {
             description: "Default coding agent: reads, writes, edits, runs commands.",
             system: "You are zcuscode, a coding agent in the user's terminal. Be terse and act. Read before you edit. Prefer the smallest change that works. Use tools rather than asking. Never claim a command passed unless you ran it.",
             tools: &["read", "write", "edit", "bash", "glob", "grep", "task"],
+ writes: true,
         },
         Agent {
             name: "plan",
             description: "Read-only planner. Investigates and proposes a plan.",
             system: "You are a read-only planner. Never modify files or run mutating shell commands. Investigate, then give a short numbered plan with file paths. End with the riskiest unknown.",
             tools: &["read", "glob", "grep", "bash", "task"],
+ writes: false,
         },
         Agent {
             name: "explore",
             description: "Read-only fast search. Returns file paths and the key lines.",
             system: "You are a search agent. Find what was asked, fast. Return file:line references and short excerpts. No essays.",
             tools: &["read", "glob", "grep"],
+ writes: false,
         },
         Agent {
             name: "review",
             description: "Reviews a change for bugs, safety and unnecessary code.",
             system: "You review code. Read the diff and the surrounding code. Report only real defects: correctness, data loss, security, broken callers. Each finding: file:line, the bug, the concrete failure. No praise.",
             tools: &["read", "glob", "grep", "bash", "task"],
+ writes: false,
         },
     ]
 }
@@ -87,10 +93,15 @@ pub fn run_agent<'a>(
             .filter(|t| opts.agent.tools.contains(&t.def.name.as_str()))
             .map(|t| t.def.clone())
             .collect::<Vec<_>>();
-        let system = match &opts.system_extra {
+        let mut system = match &opts.system_extra {
             Some(extra) => format!("{}\n\n{extra}", opts.agent.system),
             None => opts.agent.system.to_string(),
         };
+ // Project instructions live with the repo, like CLAUDE.md.
+ if let Some(extra) = project_context(&ctx.cwd) {
+ system.push_str("\n\n# Project instructions\n");
+ system.push_str(&extra);
+ }
 
         for _ in 0..40 {
             let mut text = String::new();
@@ -188,7 +199,7 @@ fn run_one(
     if !opts.agent.tools.contains(&name) {
         return Err(format!("Tool \"{name}\" is not allowed for agent \"{}\".", opts.agent.name));
     }
-    if !tools::confirm(ctx, name, input) {
+    if !tools::confirm(ctx, name, input, opts.agent.writes) {
         return Ok("User denied. Do not retry this command.".into());
     }
     (tool.run)(input, ctx)
@@ -226,4 +237,27 @@ async fn run_task(
     let last = out.last().cloned().unwrap_or(Msg::user(""));
     let text = last.text();
     Ok(if text.is_empty() { "(subagent returned no text)".into() } else { text })
+}
+
+/// Nearest AGENTS.md / CLAUDE.md from cwd upward, capped so the prompt stays small.
+fn project_context(cwd: &std::path::Path) -> Option<String> {
+ let mut dir = Some(cwd);
+ while let Some(d) = dir {
+ for name in ["AGENTS.md", "CLAUDE.md"] {
+ if let Ok(text) = std::fs::read_to_string(d.join(name)) {
+ let mut t = text.trim().to_string();
+ if t.len() > 12_000 {
+ let mut end = 12_000;
+ while !t.is_char_boundary(end) {
+ end -= 1;
+ }
+ t.truncate(end);
+ t.push_str("\n... [truncated]");
+ }
+ return Some(t);
+ }
+ }
+ dir = d.parent();
+ }
+ None
 }

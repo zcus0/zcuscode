@@ -2,3 +2,5 @@ node_modules/
 target/
 .zcuscode-session.json
 .zerocode-session.json
+# fetched from Zcus6 — contains API keys
+.zcus6/
